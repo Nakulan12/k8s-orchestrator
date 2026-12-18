@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>K8s Carbon-Resilient Orchestrator</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #020617;
+      color: #f1f5f9;
+      min-height: 100vh;
+      padding: 24px;
+    }
+    .container { max-width: 1120px; margin: 0 auto; }
+    .header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 16px; border-bottom: 1px solid #1e293b; padding-bottom: 16px; margin-bottom: 24px;
+    }
+    h1 { font-size: 22px; font-weight: 700; color: #fff; }
+    .subtitle { font-size: 13px; color: #94a3b8; margin-top: 4px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; }
+    select, button {
+      background: #0f172a; color: #f1f5f9; border: 1px solid #334155;
+      border-radius: 8px; padding: 8px 12px; font-size: 13px; cursor: pointer;
+    }
+    button.dry { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); font-weight: 600; }
+    button.live { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.4); font-weight: 600; }
+    .error {
+      background: rgba(244, 63, 94, 0.15); border: 1px solid rgba(244, 63, 94, 0.4);
+      color: #fda4af; padding: 12px; border-radius: 8px; font-size: 13px; margin-bottom: 20px; display: none;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .card {
+      background: #0f172a; border: 1px solid #1e293b; border-radius: 12px; padding: 18px;
+    }
+    .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; }
+    .value { font-size: 30px; font-weight: 700; margin-top: 6px; color: #fff; }
+    .unit { font-size: 14px; font-weight: 400; color: #94a3b8; }
+    .sub { font-size: 12px; margin-top: 6px; color: #64748b; }
+    .sky { color: #38bdf8; }
+    .emerald { color: #34d399; }
+    .badge {
+      display: inline-block; margin-top: 8px; padding: 3px 8px; border-radius: 6px;
+      font-size: 11px; font-weight: 700; border: 1px solid;
+    }
+    .LOW { background: rgba(16, 185, 129, 0.15); color: #34d399; border-color: rgba(16, 185, 129, 0.4); }
+    .MEDIUM { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border-color: rgba(245, 158, 11, 0.4); }
+    .HIGH { background: rgba(244, 63, 94, 0.15); color: #fb7185; border-color: rgba(244, 63, 94, 0.4); }
+    .feed-box { background: #0f172a; border: 1px solid #1e293b; border-radius: 12px; overflow: hidden; }
+    .feed-header {
+      padding: 12px 16px; border-bottom: 1px solid #1e293b;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .feed-header h2 { font-size: 14px; font-weight: 600; }
+    .feed-header span { font-size: 12px; color: #64748b; }
+    .feed-list { max-height: 360px; overflow-y: auto; }
+    .feed-item {
+      padding: 12px 16px; border-bottom: 1px solid #1e293b; font-size: 13px;
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
+    }
+    .action { font-family: monospace; font-weight: 700; font-size: 12px; min-width: 96px; display: inline-block; }
+    .SCALE_UP { color: #38bdf8; }
+    .SCALE_DOWN { color: #34d399; }
+    .HOLD { color: #94a3b8; }
+    .meta { font-family: monospace; font-size: 12px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <h1>Kubernetes Carbon-Resilience Orchestrator</h1>
+        <div class="subtitle">Autonomous MAPE-K Control Loop &bull; Live Telemetry &bull; Carbon-Aware Scaling</div>
+      </div>
+      <div class="controls">
+        <select id="depSelect"><option value="sample-app">sample-app</option></select>
+        <select id="gridSelect">
+          <option value="auto">Grid: Auto (Diurnal)</option>
+          <option value="clean">Grid: Clean (120 g/kWh)</option>
+          <option value="moderate">Grid: Moderate (350 g/kWh)</option>
+          <option value="dirty">Grid: Dirty (680 g/kWh)</option>
+        </select>
+        <button id="modeBtn" class="dry">Mode: Dry Run</button>
+      </div>
+    </div>
+
+    <div id="errorBox" class="error"></div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">Active Replicas</div>
+        <div class="value" id="replicas">--</div>
+        <div class="sub" id="targetReplicas">Target: --</div>
+      </div>
+      <div class="card">
+        <div class="label">Total CPU Usage</div>
+        <div class="value"><span id="cpu">--</span><span class="unit">m</span></div>
+        <div class="sub sky" id="predCpu">Predicted: --m</div>
+      </div>
+      <div class="card">
+        <div class="label">Est. Power / Emissions</div>
+        <div class="value"><span id="power">--</span><span class="unit">W</span></div>
+        <div class="sub emerald" id="emissions">-- gCO2/hr</div>
+      </div>
+      <div class="card">
+        <div class="label">Grid Carbon Intensity</div>
+        <div class="value"><span id="intensity">--</span><span class="unit"> g/kWh</span></div>
+        <div id="regimeBadge" class="badge HIGH">--</div>
+      </div>
+    </div>
+
+    <div class="feed-box">
+      <div class="feed-header">
+        <h2>Autonomous Decision Attribution Feed</h2>
+        <span>Polling every 3s</span>
+      </div>
+      <div id="feedList" class="feed-list">
+        <div class="feed-item" style="color:#64748b;">Waiting for first control cycle...</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let dryRun = true;
+    let history = [];
+
+    const depSelect = document.getElementById("depSelect");
+    const gridSelect = document.getElementById("gridSelect");
+    const modeBtn = document.getElementById("modeBtn");
+    const errorBox = document.getElementById("errorBox");
+
+    async function loadDeployments() {
+      try {
+        const res = await fetch("/api/deployments");
+        const data = await res.json();
+        if (data.deployments && data.deployments.length) {
+          depSelect.innerHTML = data.deployments
+            .map(d => `<option value="${d}">${d}</option>`)
+            .join("");
+          if (data.deployments.includes("sample-app")) {
+            depSelect.value = "sample-app";
+          }
+        }
+      } catch (e) {}
+    }
+
+    async function pollCycle() {
+      try {
+        const dep = encodeURIComponent(depSelect.value);
+        const mode = encodeURIComponent(gridSelect.value);
+        const res = await fetch(`/api/step?deployment=${dep}&grid_mode=${mode}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        errorBox.style.display = "none";
+        const s = data.snapshot;
+        const d = data.decision;
+        dryRun = data.dry_run;
+
+        modeBtn.textContent = dryRun ? "Mode: Dry Run" : "Mode: Live Scaling";
+        modeBtn.className = dryRun ? "dry" : "live";
+
+        document.getElementById("replicas").textContent = s.replica_count;
+        document.getElementById("targetReplicas").textContent = `Target: ${d.desired_replicas}`;
+        document.getElementById("cpu").textContent = s.total_cpu_millicores.toFixed(1);
+        document.getElementById("predCpu").textContent = `Predicted: ${d.predicted_cpu_millicores.toFixed(1)}m`;
+        document.getElementById("power").textContent = s.total_power_watts.toFixed(2);
+        document.getElementById("emissions").textContent = `${s.emissions_gco2_per_hr.toFixed(4)} gCO2/hr`;
+        document.getElementById("intensity").textContent = s.carbon_intensity_gco2_kwh.toFixed(0);
+
+        const badge = document.getElementById("regimeBadge");
+        badge.textContent = `${s.grid_regime} CARBON`;
+        badge.className = `badge ${s.grid_regime}`;
+
+        history.unshift(d);
+        if (history.length > 15) history.pop();
+
+        document.getElementById("feedList").innerHTML = history.map(item => `
+          <div class="feed-item">
+            <div>
+              <span class="action ${item.action}">${item.action}</span>
+              <span>${item.reason}</span>
+            </div>
+            <div class="meta">${item.current_replicas}&rarr;${item.desired_replicas} pods &bull; ${item.grid_regime}</div>
+          </div>
+        `).join("");
+      } catch (e) {
+        errorBox.textContent = `Cannot reach FastAPI backend (${e.message}). Ensure uvicorn is running.`;
+        errorBox.style.display = "block";
+      }
+    }
+
+    modeBtn.addEventListener("click", async () => {
+      const next = !dryRun;
+      await fetch("/api/config/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: next }),
+      });
+      dryRun = next;
+      modeBtn.textContent = dryRun ? "Mode: Dry Run" : "Mode: Live Scaling";
+      modeBtn.className = dryRun ? "dry" : "live";
+    });
+
+    depSelect.addEventListener("change", pollCycle);
+    gridSelect.addEventListener("change", pollCycle);
+
+    loadDeployments();
+    pollCycle();
+    setInterval(pollCycle, 3000);
+  </script>
+</body>
+</html>
