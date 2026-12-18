@@ -1,0 +1,71 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: carbon-orchestrator-sa
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: carbon-orchestrator-role
+rules:
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods", "nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    verbs: ["get", "list", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: carbon-orchestrator-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: carbon-orchestrator-role
+subjects:
+  - kind: ServiceAccount
+    name: carbon-orchestrator-sa
+    namespace: default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: carbon-orchestrator
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: carbon-orchestrator
+  template:
+    metadata:
+      labels:
+        app: carbon-orchestrator
+    spec:
+      serviceAccountName: carbon-orchestrator-sa
+      containers:
+        - name: orchestrator
+          image: nakulan12/k8s-carbon-orchestrator:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: electricity-maps-secret
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: carbon-orchestrator
+  namespace: default
+spec:
+  selector:
+    app: carbon-orchestrator
+  ports:
+    - port: 8000
+      targetPort: 8000

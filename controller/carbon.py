@@ -1,8 +1,14 @@
 import math
+import os
 import time
 from dataclasses import dataclass, asdict
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
+
+import requests
+from dotenv import load_dotenv
 from kubernetes import client, config
+
+load_dotenv()
 
 
 @dataclass
@@ -24,6 +30,8 @@ class CarbonSnapshot:
     total_memory_mib: float
     total_power_watts: float
     grid_mode: str
+    carbon_source: str
+    grid_zone: str
     carbon_intensity_gco2_kwh: float
     grid_regime: str
     emissions_gco2_per_hr: float
@@ -35,12 +43,12 @@ class CarbonSnapshot:
 
 class CarbonIntelligence:
     """
-    App-agnostic energy and carbon estimation module for Kubernetes workloads.
-    Converts live pod CPU usage (millicores) from metrics-server into estimated
-    power draw (Watts) and carbon emissions (gCO2/hr).
+    Production-ready energy and carbon estimation module.
+    Supports live Electricity Maps v3/home-assistant API with caching
+    and automatic fallback to simulated presets/diurnal curve when offline
+    or when no API key is configured.
     """
 
-    # Grid carbon intensity presets in gCO2 / kWh
     GRID_PRESETS = {
         "clean": 120.0,      # High solar/wind generation
         "moderate": 350.0,   # Mixed grid
@@ -53,22 +61,29 @@ class CarbonIntelligence:
         p_max_watts: float = 12.0,
         cpu_capacity_millicores: float = 500.0,
         pue: float = 1.2,
+        zone: Optional[str] = None,
+        cache_ttl_sec: int = 300,
     ):
         self.p_idle_watts = p_idle_watts
         self.p_max_watts = p_max_watts
         self.cpu_capacity_millicores = cpu_capacity_millicores
         self.pue = pue
+        self.zone = zone or os.getenv("ELECTRICITY_MAPS_ZONE", "IN-SO")
+        self.api_key = os.getenv("ELECTRICITY_MAPS_API_KEY", "").strip()
+        self.cache_ttl_sec = cache_ttl_sec
+        self._cache: Dict[str, tuple[float, float]] = {}
 
+        # Works both locally (kubeconfig) and inside any cloud K8s cluster
+        kube_context = os.getenv("KUBE_CONTEXT") or None
         try:
-            config.load_kube_config()
-        except Exception:
             config.load_incluster_config()
+        except Exception:
+            config.load_kube_config(context=kube_context)
 
         self.custom_api = client.CustomObjectsApi()
 
     @staticmethod
     def _parse_cpu_millicores(cpu_str: str) -> float:
-        """Convert Kubernetes CPU strings (n, u, m, or cores) to millicores."""
         if cpu_str.endswith("n"):
             return float(cpu_str[:-1]) / 1_000_000.0
         if cpu_str.endswith("u"):
@@ -79,7 +94,6 @@ class CarbonIntelligence:
 
     @staticmethod
     def _parse_memory_mib(mem_str: str) -> float:
-        """Convert Kubernetes memory strings (Ki, Mi, Gi) to MiB."""
         if mem_str.endswith("Ki"):
             return float(mem_str[:-2]) / 1024.0
         if mem_str.endswith("Mi"):
@@ -88,18 +102,51 @@ class CarbonIntelligence:
             return float(mem_str[:-2]) * 1024.0
         return float(mem_str) / (1024.0 * 1024.0)
 
-    def get_grid_carbon_intensity(self, mode: str = "auto") -> tuple[float, str]:
+    def _fetch_live_intensity(self, zone: str) -> Optional[float]:
+        """Fetch live carbon intensity from Electricity Maps with caching."""
+        if not self.api_key:
+            return None
+
+        now = time.time()
+        cached = self._cache.get(zone)
+        if cached and (now - cached[0]) < self.cache_ttl_sec:
+            return cached[1]
+
+        url = f"https://api.electricitymaps.com/v3/home-assistant?zone={zone}"
+        try:
+            resp = requests.get(url, headers={"auth-token": self.api_key}, timeout=5)
+            resp.raise_for_status()
+            data = resp.json()
+            intensity = float(data["data"]["carbonIntensity"])
+            self._cache[zone] = (now, intensity)
+            return intensity
+        except Exception:
+            return cached[1] if cached else None
+
+    def get_grid_carbon_intensity(self, mode: str = "auto") -> tuple[float, str, str]:
         """
-        Return (carbon_intensity_gco2_per_kwh, grid_regime).
-        Supports: 'clean', 'moderate', 'dirty', or 'auto' (smooth diurnal wave).
+        Return (carbon_intensity_gco2_per_kwh, grid_regime, source).
+        Modes: 'live', 'clean', 'moderate', 'dirty', or 'auto'.
         """
         mode = mode.lower().strip()
+        source = "simulated"
+
         if mode in self.GRID_PRESETS:
             intensity = self.GRID_PRESETS[mode]
+            source = f"preset:{mode}"
+        elif mode == "live" or (mode == "auto" and self.api_key):
+            live_val = self._fetch_live_intensity(self.zone)
+            if live_val is not None:
+                intensity = live_val
+                source = f"electricity-maps:{self.zone}"
+            else:
+                phase = (time.time() % 120.0) / 120.0
+                intensity = 400.0 + 270.0 * math.sin(2.0 * math.pi * phase)
+                source = "simulated-fallback"
         else:
-            # Smooth 120-second simulated cycle between 130 and 670 gCO2/kWh for live demos
             phase = (time.time() % 120.0) / 120.0
             intensity = 400.0 + 270.0 * math.sin(2.0 * math.pi * phase)
+            source = "simulated-diurnal"
 
         if intensity < 250.0:
             regime = "LOW"
@@ -108,13 +155,9 @@ class CarbonIntelligence:
         else:
             regime = "HIGH"
 
-        return round(intensity, 2), regime
+        return round(intensity, 2), regime, source
 
     def estimate_pod_power_watts(self, cpu_millicores: float) -> tuple[float, float]:
-        """
-        Linear utilization-based server power model scaled by PUE:
-            P(u) = (P_idle + (P_max - P_idle) * u) * PUE
-        """
         u = min(max(cpu_millicores / self.cpu_capacity_millicores, 0.0), 1.0)
         watts = (self.p_idle_watts + (self.p_max_watts - self.p_idle_watts) * u) * self.pue
         return round(u, 4), round(watts, 3)
@@ -125,7 +168,6 @@ class CarbonIntelligence:
         namespace: str = "default",
         grid_mode: str = "auto",
     ) -> CarbonSnapshot:
-        """Fetch live pod metrics from metrics-server and compute power + carbon."""
         metrics_resp = self.custom_api.list_namespaced_custom_object(
             group="metrics.k8s.io",
             version="v1beta1",
@@ -163,8 +205,7 @@ class CarbonIntelligence:
             total_mem += pod_mem
             total_watts += watts
 
-        intensity, regime = self.get_grid_carbon_intensity(grid_mode)
-        # gCO2/hr = kW * (gCO2 / kWh)
+        intensity, regime, source = self.get_grid_carbon_intensity(grid_mode)
         emissions_gco2_hr = (total_watts / 1000.0) * intensity
 
         return CarbonSnapshot(
@@ -176,6 +217,8 @@ class CarbonIntelligence:
             total_memory_mib=round(total_mem, 2),
             total_power_watts=round(total_watts, 3),
             grid_mode=grid_mode,
+            carbon_source=source,
+            grid_zone=self.zone,
             carbon_intensity_gco2_kwh=intensity,
             grid_regime=regime,
             emissions_gco2_per_hr=round(emissions_gco2_hr, 4),
@@ -185,12 +228,11 @@ class CarbonIntelligence:
 
 if __name__ == "__main__":
     ci = CarbonIntelligence()
-    for mode in ["clean", "moderate", "dirty", "auto"]:
+    for mode in ["live", "clean", "moderate", "dirty", "auto"]:
         snap = ci.get_snapshot(deployment_name="sample-app", grid_mode=mode)
         print(
-            f"[{snap.grid_mode.upper():8s}] Pods: {snap.replica_count} | "
-            f"CPU: {snap.total_cpu_millicores:6.2f}m | "
-            f"Power: {snap.total_power_watts:6.3f}W | "
+            f"[{snap.grid_mode.upper():8s}] Source: {snap.carbon_source:22s} | "
+            f"Pods: {snap.replica_count} | CPU: {snap.total_cpu_millicores:6.2f}m | "
             f"Grid: {snap.carbon_intensity_gco2_kwh:6.1f} gCO2/kWh ({snap.grid_regime}) | "
             f"Emissions: {snap.emissions_gco2_per_hr:6.4f} gCO2/hr"
         )
