@@ -1,6 +1,25 @@
+@"
+# Python virtual environment
 .venv/
-__pycache__/
-*.pyc
-*.pyo
+venv/
+env/
+
+# Environment variables & secrets (NEVER commit)
 .env
-*.log
+*.env
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Local SQLite database
+*.db
+data/
+
+# OS & editor files
+.vscode/
+.DS_Store
+Thumbs.db
+"@ | Set-Content -Path .gitignore -Encoding UTF8
