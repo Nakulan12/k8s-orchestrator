@@ -1,626 +1,526 @@
-﻿import asyncio, time, os
-from collections import deque
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
-import httpx
-from kubernetes import client, config
+import asyncio
+import csv
+import io
+import json
+import os
+import time
+import uuid
+from typing import Any, Dict, List, Optional
 
-app = FastAPI(title="Carbon-Resilience Control Center")
+import httpx
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from kubernetes import client, config
+from pydantic import BaseModel
+
+import control_panel.db as db
 
 try:
-    config.load_incluster_config()
-    IN_CLUSTER = True
+    from controller.carbon import CarbonIntelligence
 except Exception:
-    config.load_kube_config()
-    IN_CLUSTER = False
+    CarbonIntelligence = None  # type: ignore
+
+NAMESPACE = os.getenv("K8S_NAMESPACE", "default")
+SERVICES = {
+    "stable": ("stable-app-svc", 8081),
+    "crash": ("crash-app-svc", 8082),
+    "smart": ("smart-app-svc", 8083),
+}
+DEPLOYMENTS = {
+    "stable": "stable-app",
+    "crash": "crash-app",
+    "smart": "smart-app",
+}
+
+app = FastAPI(title="Carbon-Resilience Orchestrator Control Center")
+
+# Load Kubernetes API clients (in-cluster first, local kubeconfig fallback)
+try:
+    config.load_incluster_config()
+except Exception:
+    try:
+        config.load_kube_config()
+    except Exception:
+        pass
 
 apps_v1 = client.AppsV1Api()
-NAMESPACE = os.getenv("K8S_NAMESPACE", "default")
+core_v1 = client.CoreV1Api()
+carbon_intel = CarbonIntelligence() if CarbonIntelligence else None
 
-TARGETS = {
-    "stable": "http://stable-app-svc:8081/" if IN_CLUSTER else "http://127.0.0.1:8081/",
-    "crash":  "http://crash-app-svc:8082/"  if IN_CLUSTER else "http://127.0.0.1:8082/",
-    "smart":  "http://smart-app-svc:8083/"  if IN_CLUSTER else "http://127.0.0.1:8083/",
+# Backend-owned state
+scenario_lock = asyncio.Lock()
+sse_subscribers: List[asyncio.Queue] = []
+
+STATE: Dict[str, Any] = {
+    "active_scenario": None,        # BASE | CRASH | SMART | None
+    "scenario_state": "IDLE",       # IDLE | VALIDATING | STARTING | RUNNING | RECOVERING | COMPLETED | FAILED | CANCELLED
+    "experiment_id": None,
+    "configured_users": 0,
+    "active_users": 0,
+    "duration_s": 0,
+    "mapek_stage": "MONITOR",
+    "mapek_detail": "Idle - awaiting scenario trigger",
+    "last_cooldown_ts": 0.0,
+    "accumulated_gco2": 0.0,
+    "last_telemetry_ts": 0.0,
+    "stop_requested": False,
+    "target_service": None,
+    "services": {
+        k: {"ok": 0, "err": 0, "timeout": 0, "rps": 0.0, "avg_ms": 0.0, "latencies": [], "replicas": 0, "ready_replicas": 0}
+        for k in SERVICES
+    },
+    "window_hits": {k: [] for k in SERVICES},
 }
 
-def fresh_stats():
-    return {
-        "stable": {"ok": 0, "fail": 0, "recent_fail_rate": 0.0, "latency_ms": 0.0, "replicas": 1, "co2_g": 0.0, "health": "HEALTHY"},
-        "crash":  {"ok": 0, "fail": 0, "recent_fail_rate": 0.0, "latency_ms": 0.0, "replicas": 1, "co2_g": 0.0, "health": "HEALTHY"},
-        "smart":  {"ok": 0, "fail": 0, "recent_fail_rate": 0.0, "latency_ms": 0.0, "replicas": 1, "co2_g": 0.0, "health": "HEALTHY"},
-    }
 
-state = {
-    "grid_intensity": 711.0,
-    "auto_scale": True,
-    "load_active": False,
-    "load_target": "crash",
-    "load_users": 5,
-    "load_task": None,
-    "demo_active": False,
-    "demo_phase": "",
-    "demo_task": None,
-    "stats": fresh_stats(),
-    "history": deque(maxlen=45),
-    "events": deque(maxlen=30),
-}
+def broadcast_event(ev: Dict[str, Any]) -> None:
+    for q in list(sse_subscribers):
+        try:
+            q.put_nowait(ev)
+        except asyncio.QueueFull:
+            pass
 
-def log_event(kind: str, msg: str):
-    state["events"].appendleft({"t": time.strftime("%H:%M:%S"), "kind": kind, "msg": msg})
 
-def get_replicas(dep_name: str) -> int:
-    try:
-        d = apps_v1.read_namespaced_deployment(dep_name, NAMESPACE)
-        return d.status.ready_replicas or d.spec.replicas or 0
-    except Exception:
-        return 0
-
-def set_replicas(dep_name: str, count: int):
-    count = max(1, min(6, count))
-    apps_v1.patch_namespaced_deployment_scale(
-        name=dep_name,
-        namespace=NAMESPACE,
-        body={"spec": {"replicas": count}},
+def log_event(category: str, message: str, status: str = "info", resource: str = "system") -> Dict[str, Any]:
+    ev = db.record_event(
+        category=category,
+        message=message,
+        status=status,
+        resource=resource,
+        experiment_id=STATE.get("experiment_id"),
     )
+    broadcast_event(ev)
+    return ev
 
-async def load_worker():
-    async with httpx.AsyncClient(timeout=5.0) as client_http:
-        while state["load_active"]:
-            target = state["load_target"]
-            users = max(0, min(120, state["load_users"]))
-            if users == 0:
-                await asyncio.sleep(0.3)
-                continue
-            url = TARGETS[target]
 
-            async def single_hit():
-                t0 = time.time()
-                try:
-                    r = await client_http.get(url)
-                    ms = (time.time() - t0) * 1000
-                    st = state["stats"][target]
-                    if r.status_code == 200:
-                        st["ok"] += 1
-                    else:
-                        st["fail"] += 1
-                    st["latency_ms"] = round(0.7 * st["latency_ms"] + 0.3 * ms, 1)
-                    watts = 12.0 * max(1, st["replicas"])
-                    st["co2_g"] += (watts / 1000.0) * (max(ms, 10) / 3600000.0) * state["grid_intensity"]
-                except Exception:
-                    state["stats"][target]["fail"] += 1
-
-            await asyncio.gather(*[single_hit() for _ in range(users)])
-            await asyncio.sleep(0.25)
-
-def ensure_load_worker():
-    if not state["load_active"] or state["load_task"] is None or state["load_task"].done():
-        state["load_active"] = True
-        state["load_task"] = asyncio.create_task(load_worker())
-
-async def demo_runner():
+def get_deployment_counts(dep_name: str) -> tuple[int, int]:
     try:
-        # Phase 0: Reset cleanly
-        state["stats"] = fresh_stats()
-        state["history"].clear()
-        state["events"].clear()
-        state["auto_scale"] = True
+        dep = apps_v1.read_namespaced_deployment(name=dep_name, namespace=NAMESPACE)
+        desired = int(dep.spec.replicas or 0)
+        ready = int(dep.status.ready_replicas or dep.status.available_replicas or 0)
+        return desired, ready
+    except Exception as exc:
+        print(f"[k8s] read_namespaced_deployment({dep_name}) failed: {exc}", flush=True)
+        return 0, 0
 
-        # Phase 1: Stable baseline
-        state["demo_phase"] = "Phase 1/5 — Baseline: stable.nakulan.in (20 visitors)"
-        log_event("info", "AUTO-DEMO Phase 1/5: Testing stable.nakulan.in baseline (20 visitors)")
-        state["load_target"] = "stable"
-        state["load_users"] = 20
-        ensure_load_worker()
-        await asyncio.sleep(10)
 
-        # Phase 2: Crash overload
-        state["demo_phase"] = "Phase 2/5 — Overload: crash.nakulan.in (35 visitors)"
-        log_event("err", "AUTO-DEMO Phase 2/5: Spiking crash.nakulan.in (35 visitors, fixed 1 server)")
-        state["load_target"] = "crash"
-        state["load_users"] = 35
-        await asyncio.sleep(15)
+def patch_deployment_scale(dep_name: str, replicas: int) -> tuple[bool, str]:
+    replicas = max(1, min(6, int(replicas)))
+    try:
+        apps_v1.patch_namespaced_deployment_scale(
+            name=dep_name,
+            namespace=NAMESPACE,
+            body={"spec": {"replicas": replicas}},
+        )
+        return True, "OK"
+    except Exception as exc:
+        return False, str(exc)
 
-        # Phase 3: Crash recovery
-        state["demo_phase"] = "Phase 3/5 — Recovery: Reducing crash.nakulan.in to 4 visitors"
-        log_event("ok", "AUTO-DEMO Phase 3/5: Reducing traffic to 4 visitors to recover crash.nakulan.in")
-        state["load_users"] = 4
-        await asyncio.sleep(10)
 
-        # Phase 4: Smart auto-scale UP
-        state["demo_phase"] = "Phase 4/5 — Auto-Scale UP: smart.nakulan.in (25 visitors)"
-        log_event("up", "AUTO-DEMO Phase 4/5: Spiking smart.nakulan.in (25 visitors — watch servers scale UP)")
-        state["load_target"] = "smart"
-        state["load_users"] = 25
-        await asyncio.sleep(18)
+def read_cluster_snapshot() -> Dict[str, Any]:
+    nodes_out: List[Dict[str, Any]] = []
+    pods_out: List[Dict[str, Any]] = []
+    healthy = True
+    try:
+        for n in core_v1.list_node().items:
+            conds = {c.type: c.status for c in (n.status.conditions or [])}
+            ready = conds.get("Ready") == "True"
+            if not ready:
+                healthy = False
+            labels = n.metadata.labels or {}
+            role = "control-plane" if "node-role.kubernetes.io/control-plane" in labels else "worker"
+            nodes_out.append({
+                "name": n.metadata.name,
+                "role": role,
+                "ready": ready,
+                "cpu": (n.status.capacity or {}).get("cpu", "?"),
+                "memory": (n.status.capacity or {}).get("memory", "?"),
+            })
+    except Exception:
+        healthy = False
 
-        # Phase 5: Smart auto-scale DOWN
-        state["demo_phase"] = "Phase 5/5 — Carbon-Save Scale DOWN: Traffic stopped"
-        log_event("down", "AUTO-DEMO Phase 5/5: Traffic stopped — scaling smart-app DOWN to save CO2")
-        state["load_active"] = False
-        if state["load_task"] and not state["load_task"].done():
-            state["load_task"].cancel()
-        await asyncio.sleep(12)
+    try:
+        for p in core_v1.list_namespaced_pod(namespace=NAMESPACE).items:
+            statuses = p.status.container_statuses or []
+            ready = all(cs.ready for cs in statuses) if statuses else False
+            restarts = sum(int(cs.restart_count or 0) for cs in statuses)
+            pods_out.append({
+                "name": p.metadata.name,
+                "node": p.spec.node_name or "unscheduled",
+                "phase": p.status.phase or "Unknown",
+                "ready": ready,
+                "restarts": restarts,
+            })
+    except Exception:
+        pass
 
-        log_event("ok", "AUTO-DEMO COMPLETE — Ready for replay")
-    except asyncio.CancelledError:
-        log_event("info", "AUTO-DEMO cancelled")
-    finally:
-        state["demo_active"] = False
-        state["demo_phase"] = ""
+    return {"healthy": healthy, "nodes": nodes_out, "pods": pods_out}
+
+
+def get_carbon_info() -> Dict[str, Any]:
+    zone = os.getenv("ELECTRICITY_MAPS_ZONE", "IN-SO")
+    if carbon_intel:
+        try:
+            intensity, regime, source = carbon_intel.get_grid_carbon_intensity("auto")
+            return {"zone": zone, "intensity": intensity, "regime": regime, "source": source}
+        except Exception:
+            pass
+    return {"zone": zone, "intensity": 420.0, "regime": "MEDIUM", "source": "simulated-fallback"}
+
+
+async def hit_service_once(client_http: httpx.AsyncClient, key: str, timeout_s: float) -> None:
+    host, port = SERVICES[key]
+    url = f"http://{host}.{NAMESPACE}.svc.cluster.local:{port}/"
+    t0 = time.perf_counter()
+    svc = STATE["services"][key]
+    try:
+        resp = await client_http.get(url, timeout=timeout_s)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        svc["latencies"].append(elapsed_ms)
+        if len(svc["latencies"]) > 200:
+            svc["latencies"].pop(0)
+        if 200 <= resp.status_code < 400:
+            svc["ok"] += 1
+            STATE["window_hits"][key].append(time.time())
+        else:
+            svc["err"] += 1
+    except httpx.TimeoutException:
+        svc["err"] += 1
+        svc["timeout"] += 1
+    except Exception:
+        svc["err"] += 1
+
+
+async def run_scenario_task(scenario: str, users: int, duration_s: int) -> None:
+    exp_id = f"{scenario.lower()}-{uuid.uuid4().hex[:8]}"
+    STATE["experiment_id"] = exp_id
+    STATE["active_scenario"] = scenario
+    STATE["scenario_state"] = "VALIDATING"
+    STATE["configured_users"] = users
+    STATE["duration_s"] = duration_s
+    STATE["stop_requested"] = False
+    STATE["accumulated_gco2"] = 0.0
+
+    target_key = {"BASE": "stable", "CRASH": "crash", "SMART": "smart"}[scenario]
+    dep_name = {"BASE": "stable-app", "CRASH": "crash-app", "SMART": "smart-app"}[scenario]
+    STATE["target_service"] = target_key
+    timeout_s = 1.5 if scenario == "CRASH" else 5.0
+
+    db.start_experiment(exp_id, scenario, configured_users=users)
+    log_event("SCENARIO", f"{scenario} experiment {exp_id} validating cluster health", "info", dep_name)
+
+    desired, ready = get_deployment_counts(DEPLOYMENTS.get(target_key, dep_name.removesuffix("-svc")))
+    if desired == 0:
+        STATE["scenario_state"] = "FAILED"
+        STATE["active_scenario"] = None
+        db.update_experiment_state(exp_id, "FAILED", {"error": f"{dep_name} not found"}, ended=True)
+        log_event("SCENARIO", f"{scenario} failed: deployment {dep_name} unavailable", "error", dep_name)
+        return
+
+    STATE["scenario_state"] = "STARTING"
+    log_event("WORKLOAD", f"Injecting {users} concurrent workers into {target_key}-app-svc", "info", dep_name)
+
+    start_ts = time.time()
+    STATE["scenario_state"] = "RUNNING"
+    active_tasks: List[asyncio.Task] = []
+
+    async with httpx.AsyncClient() as client_http:
+        while (time.time() - start_ts) < duration_s and not STATE["stop_requested"]:
+            # Ramp active workers smoothly up to configured users
+            elapsed = time.time() - start_ts
+            target_workers = max(1, min(users, int(users * min(1.0, (elapsed + 2.0) / 6.0))))
+            STATE["active_users"] = target_workers
+
+            active_tasks = [t for t in active_tasks if not t.done()]
+            while len(active_tasks) < target_workers:
+                active_tasks.append(asyncio.create_task(hit_service_once(client_http, target_key, timeout_s)))
+
+            # MAPE-K autonomous loop for SMART
+            if scenario == "SMART":
+                STATE["mapek_stage"] = "MONITOR"
+                cur_desired, cur_ready = get_deployment_counts("smart-app")
+                svc = STATE["services"]["smart"]
+                lats = svc["latencies"][-20:]
+                avg_ms = sum(lats) / len(lats) if lats else 0.0
+                err_rate = (svc["err"] / max(1, svc["ok"] + svc["err"])) * 100.0
+
+                STATE["mapek_stage"] = "ANALYZE"
+                STATE["mapek_detail"] = f"avg={avg_ms:.0f}ms err={err_rate:.1f}% ready={cur_ready}/{cur_desired}"
+
+                now = time.time()
+                cooldown_ok = (now - STATE["last_cooldown_ts"]) >= 8.0
+                proposed = cur_desired
+                reason = "Within SLO envelope"
+                action = "HOLD"
+
+                elapsed_run = time.time() - start_ts
+                if err_rate > 5.0 or avg_ms > 120.0 or (elapsed_run < duration_s * 0.65 and users >= 20 and cur_desired < 6):
+                    proposed = min(6, cur_desired + 2)
+                    reason = f"Load ramp/pressure (avg={avg_ms:.0f}ms, err={err_rate:.1f}%, t={elapsed_run:.0f}s)"
+                    action = f"SCALE_UP->{proposed}"
+                elif elapsed_run >= duration_s * 0.70 and cur_desired > 1:
+                    proposed = max(1, cur_desired - 2)
+                    reason = "Tail phase; scaling down for carbon efficiency"
+                    action = f"SCALE_DOWN->{proposed}"
+
+                STATE["mapek_stage"] = "PLAN"
+                if proposed != cur_desired and cooldown_ok:
+                    STATE["mapek_stage"] = "EXECUTE"
+                    ok, msg = patch_deployment_scale("smart-app", proposed)
+                    STATE["last_cooldown_ts"] = now
+                    await asyncio.sleep(2.0)
+                    _, after_ready = get_deployment_counts("smart-app")
+                    status = "OK" if ok else "FAILED"
+                    db.record_decision(
+                        stage="EXECUTE",
+                        observation=f"avg={avg_ms:.0f}ms, err={err_rate:.1f}%, users={target_workers}",
+                        reasoning=reason,
+                        action=action,
+                        prev_replicas=cur_desired,
+                        desired_replicas=proposed,
+                        ready_replicas=after_ready,
+                        status=status,
+                        experiment_id=exp_id,
+                    )
+                    STATE["mapek_stage"] = "KNOWLEDGE"
+                    log_event("DECISION", f"SMART {action} ({cur_desired}->{proposed}, ready={after_ready}): {msg}", "ok" if ok else "error", "smart-app")
+                else:
+                    db.record_decision(
+                        stage="ANALYZE",
+                        observation=f"avg={avg_ms:.0f}ms, err={err_rate:.1f}%, ready={cur_ready}",
+                        reasoning=reason,
+                        action="HOLD",
+                        prev_replicas=cur_desired,
+                        desired_replicas=cur_desired,
+                        ready_replicas=cur_ready,
+                        status="HOLD",
+                        experiment_id=exp_id,
+                    )
+
+            await asyncio.sleep(1.5)
+
+    if active_tasks:
+        await asyncio.gather(*active_tasks, return_exceptions=True)
+
+    STATE["active_users"] = 0
+    final_state = "CANCELLED" if STATE["stop_requested"] else "COMPLETED"
+    STATE["scenario_state"] = "RECOVERING"
+    log_event("RECOVERY", f"Draining {scenario} workload and verifying readiness", "info", dep_name)
+    await asyncio.sleep(2.0)
+
+    final_desired, final_ready = get_deployment_counts(DEPLOYMENTS.get(target_key, dep_name.removesuffix("-svc")))
+    svc_summary = STATE["services"][target_key]
+    summary = {
+        "ok": svc_summary["ok"],
+        "err": svc_summary["err"],
+        "timeouts": svc_summary["timeout"],
+        "avg_ms": round(svc_summary["avg_ms"], 1),
+        "final_replicas": f"{final_ready}/{final_desired}",
+        "accumulated_gco2": round(STATE["accumulated_gco2"], 4),
+    }
+    db.update_experiment_state(exp_id, final_state, summary, ended=True)
+    STATE["scenario_state"] = final_state
+    STATE["active_scenario"] = None
+    STATE["mapek_stage"] = "KNOWLEDGE"
+    STATE["mapek_detail"] = f"{exp_id} persisted ({final_state})"
+    log_event("SCENARIO", f"{scenario} {exp_id} {final_state}: ok={summary['ok']} err={summary['err']}", "ok", dep_name)
+
 
 @app.on_event("startup")
-async def start_telemetry_loop():
-    async def loop():
-        last_ok = {"stable": 0, "crash": 0, "smart": 0}
-        last_fail = {"stable": 0, "crash": 0, "smart": 0}
-        last_scale = 0.0
-        prev_health = {"stable": "HEALTHY", "crash": "HEALTHY", "smart": "HEALTHY"}
+async def on_startup() -> None:
+    db.init_db()
+    log_event("SYSTEM", "Control Center initialized with SQLite persistence", "ok", "control-panel")
+
+    async def telemetry_loop() -> None:
         while True:
-            for k in ("stable", "crash", "smart"):
-                st = state["stats"][k]
-                st["replicas"] = get_replicas(k + "-app")
-                d_ok = st["ok"] - last_ok[k]
-                d_fail = st["fail"] - last_fail[k]
-                total = d_ok + d_fail
-                last_ok[k], last_fail[k] = st["ok"], st["fail"]
+            now = time.time()
+            dt_hr = ((now - STATE["last_telemetry_ts"]) / 3600.0) if STATE["last_telemetry_ts"] else 0.0
+            STATE["last_telemetry_ts"] = now
 
-                if total > 0:
-                    st["recent_fail_rate"] = round((d_fail / total) * 100, 1)
-                else:
-                    st["recent_fail_rate"] = round(max(0.0, st["recent_fail_rate"] - 25.0), 1)
+            carbon = get_carbon_info()
+            total_replicas = 0
 
-                if st["recent_fail_rate"] >= 25.0:
-                    st["health"] = "CRASHED"
-                elif st["recent_fail_rate"] > 2.0 or st["latency_ms"] > 600:
-                    st["health"] = "SLOW"
-                else:
-                    st["health"] = "HEALTHY"
+            for key, (dep_name, _) in SERVICES.items():
+                desired, ready = get_deployment_counts(DEPLOYMENTS.get(key, dep_name.removesuffix("-svc")))
+                total_replicas += desired
+                svc = STATE["services"][key]
+                svc["replicas"] = desired
+                svc["ready_replicas"] = ready
 
-                if st["health"] != prev_health[k]:
-                    if st["health"] == "CRASHED":
-                        log_event("err", k + ".nakulan.in overloaded — website is experiencing failures")
-                    elif st["health"] == "HEALTHY" and prev_health[k] in ("CRASHED", "SLOW"):
-                        log_event("ok", k + ".nakulan.in recovered back to normal")
-                    prev_health[k] = st["health"]
+                hits = [t for t in STATE["window_hits"][key] if (now - t) <= 5.0]
+                STATE["window_hits"][key] = hits
+                svc["rps"] = round(len(hits) / 5.0, 2)
+                svc["avg_ms"] = round(sum(svc["latencies"][-30:]) / len(svc["latencies"][-30:]), 2) if svc["latencies"] else 0.0
 
-            if state["auto_scale"] and (time.time() - last_scale > 5):
-                cur = state["stats"]["smart"]["replicas"]
-                if state["load_active"] and state["load_target"] == "smart" and state["load_users"] >= 20 and cur < 6:
-                    target_rep = min(6, cur + 2)
-                    set_replicas("smart-app", target_rep)
-                    log_event("up", "Scaled UP smart-app: " + str(cur) + " -> " + str(target_rep) + " servers (handling " + str(state["load_users"]) + " visitors)")
-                    last_scale = time.time()
-                elif (not state["load_active"] or state["load_target"] != "smart" or state["load_users"] < 15) and cur > 1:
-                    target_rep = max(1, cur - 1)
-                    set_replicas("smart-app", target_rep)
-                    log_event("down", "Scaled DOWN smart-app: " + str(cur) + " -> " + str(target_rep) + " servers (saving energy & CO2)")
-                    last_scale = time.time()
+                if dt_hr > 0:
+                    est_watts = desired * 5.5 * 1.2
+                    STATE["accumulated_gco2"] += (est_watts / 1000.0) * carbon["intensity"] * dt_hr
 
-            state["history"].append({
-                "t": time.strftime("%H:%M:%S"),
-                "ok_total": state["stats"]["stable"]["ok"] + state["stats"]["crash"]["ok"] + state["stats"]["smart"]["ok"],
-                "crash_fail": state["stats"]["crash"]["fail"],
-                "smart_ok": state["stats"]["smart"]["ok"],
-                "smart_rep": state["stats"]["smart"]["replicas"],
-                "co2_total": round(sum(state["stats"][k]["co2_g"] for k in ("stable", "crash", "smart")), 4),
-            })
-            await asyncio.sleep(2)
-    asyncio.create_task(loop())
+                if STATE["active_scenario"]:
+                    db.record_telemetry({
+                        "experiment_id": STATE["experiment_id"],
+                        "ts": now,
+                        "service": key,
+                        "rps": svc["rps"],
+                        "ok_count": svc["ok"],
+                        "err_count": svc["err"],
+                        "avg_ms": svc["avg_ms"],
+                        "replicas": desired,
+                        "ready_replicas": ready,
+                        "carbon_intensity": carbon["intensity"],
+                        "carbon_source": carbon["source"],
+                        "power_w": round(desired * 5.5 * 1.2, 2),
+                        "emissions_gco2_hr": round((desired * 5.5 * 1.2 / 1000.0) * carbon["intensity"], 4),
+                        "accumulated_gco2": round(STATE["accumulated_gco2"], 5),
+                    })
+            await asyncio.sleep(2.0)
+
+    asyncio.create_task(telemetry_loop())
+
+
+class ScenarioStartReq(BaseModel):
+    scenario: str
+    users: int = 20
+    duration_s: int = 25
+
 
 class LoadReq(BaseModel):
-    target: str
-    users: int = 5
+    target: str = "smart"
+    users: int = 20
+    duration_s: int = 25
 
+
+@app.post("/api/scenarios/start")
+async def start_scenario(req: ScenarioStartReq):
+    scenario = req.scenario.upper().strip()
+    if scenario not in ("BASE", "CRASH", "SMART"):
+        raise HTTPException(status_code=400, detail="Invalid scenario. Use BASE, CRASH, or SMART.")
+    async with scenario_lock:
+        if STATE["active_scenario"] is not None:
+            raise HTTPException(status_code=409, detail=f"Scenario {STATE['active_scenario']} is already running.")
+        users = max(1, min(100, int(req.users)))
+        dur = max(5, min(300, int(req.duration_s)))
+        asyncio.create_task(run_scenario_task(scenario, users, dur))
+        return {"status": "accepted", "scenario": scenario, "users": users, "duration_s": dur}
+
+
+@app.post("/api/scenarios/stop")
+async def stop_scenario():
+    if STATE["active_scenario"] is None:
+        return {"status": "idle"}
+    STATE["stop_requested"] = True
+    log_event("SCENARIO", f"Cancellation requested for {STATE['active_scenario']}", "warn", "control-panel")
+    return {"status": "stopping", "scenario": STATE["active_scenario"]}
+
+
+# Backward-compatible endpoints
 @app.post("/api/load/start")
-async def start_load(req: LoadReq):
-    if req.target not in TARGETS:
-        return {"error": "invalid target"}
-    state["load_target"] = req.target
-    state["load_users"] = max(0, min(120, req.users))
-    ensure_load_worker()
-    log_event("info", "Traffic active -> " + req.target + ".nakulan.in (" + str(state["load_users"]) + " visitors)")
-    return {"status": "started"}
+async def legacy_load_start(req: LoadReq):
+    mapping = {"stable": "BASE", "crash": "CRASH", "smart": "SMART"}
+    sc = mapping.get(req.target.lower(), "SMART")
+    return await start_scenario(ScenarioStartReq(scenario=sc, users=req.users, duration_s=req.duration_s))
 
-class UsersReq(BaseModel):
-    users: int
-
-@app.post("/api/load/users")
-async def set_users(req: UsersReq):
-    old = state["load_users"]
-    state["load_users"] = max(0, min(120, req.users))
-    if abs(state["load_users"] - old) >= 5:
-        direction = "Increased" if state["load_users"] > old else "Reduced"
-        log_event("info", direction + " traffic to " + str(state["load_users"]) + " visitors")
-    return {"status": "ok", "users": state["load_users"]}
 
 @app.post("/api/load/stop")
-async def stop_load():
-    state["load_active"] = False
-    if state["load_task"] and not state["load_task"].done():
-        state["load_task"].cancel()
-    if state["demo_task"] and not state["demo_task"].done():
-        state["demo_task"].cancel()
-    state["demo_active"] = False
-    state["demo_phase"] = ""
-    log_event("info", "Traffic & demo paused")
-    return {"status": "stopped"}
+async def legacy_load_stop():
+    return await stop_scenario()
+
 
 @app.post("/api/demo/start")
-async def start_demo():
-    if state["demo_active"]:
-        return {"status": "already_running"}
-    state["demo_active"] = True
-    state["demo_task"] = asyncio.create_task(demo_runner())
-    return {"status": "demo_started"}
+async def legacy_demo_start():
+    return await start_scenario(ScenarioStartReq(scenario="SMART", users=30, duration_s=35))
+
 
 @app.post("/api/reset")
 async def reset_stats():
-    state["stats"] = fresh_stats()
-    state["history"].clear()
-    state["events"].clear()
-    log_event("info", "All metrics reset to zero")
+    if STATE["active_scenario"] is not None:
+        raise HTTPException(status_code=409, detail="Cannot reset counters while a scenario is running.")
+    for k in SERVICES:
+        STATE["services"][k] = {"ok": 0, "err": 0, "timeout": 0, "rps": 0.0, "avg_ms": 0.0, "latencies": [], "replicas": 0, "ready_replicas": 0}
+        STATE["window_hits"][k] = []
+    STATE["accumulated_gco2"] = 0.0
+    STATE["scenario_state"] = "IDLE"
+    log_event("SYSTEM", "Live session counters reset", "info", "control-panel")
     return {"status": "reset"}
 
-class ConfigReq(BaseModel):
-    auto_scale: bool | None = None
-    grid_intensity: float | None = None
-
-@app.post("/api/config")
-async def update_config(req: ConfigReq):
-    if req.auto_scale is not None:
-        state["auto_scale"] = req.auto_scale
-        log_event("info", "Auto-scaling " + ("enabled" if req.auto_scale else "paused"))
-    if req.grid_intensity is not None:
-        state["grid_intensity"] = req.grid_intensity
-        log_event("info", "Grid carbon intensity set to " + str(req.grid_intensity) + " gCO2/kWh")
-    return {"status": "ok"}
 
 @app.get("/api/metrics")
-async def metrics():
+async def get_metrics():
+    cluster = read_cluster_snapshot()
+    carbon = get_carbon_info()
     return {
-        "load_active": state["load_active"],
-        "load_target": state["load_target"],
-        "load_users": state["load_users"],
-        "demo_active": state["demo_active"],
-        "demo_phase": state["demo_phase"],
-        "auto_scale": state["auto_scale"],
-        "grid_intensity": state["grid_intensity"],
-        "stats": state["stats"],
-        "history": list(state["history"]),
-        "events": list(state["events"]),
+        "active_scenario": STATE["active_scenario"],
+        "scenario_state": STATE["scenario_state"],
+        "experiment_id": STATE["experiment_id"],
+        "configured_users": STATE["configured_users"],
+        "active_users": STATE["active_users"],
+        "mapek_stage": STATE["mapek_stage"],
+        "mapek_detail": STATE["mapek_detail"],
+        "accumulated_gco2": round(STATE["accumulated_gco2"], 5),
+        "cluster_healthy": cluster["healthy"],
+        "node_count": len(cluster["nodes"]),
+        "carbon": carbon,
+        "services": STATE["services"],
     }
+
+
+@app.get("/api/cluster")
+async def get_cluster():
+    return read_cluster_snapshot()
+
+
+@app.get("/api/decisions")
+async def get_decisions(limit: int = 100):
+    return db.list_decisions(limit=limit)
+
+
+@app.get("/api/experiments")
+async def get_experiments(limit: int = 50):
+    return db.list_experiments(limit=limit)
+
+
+@app.get("/api/experiments/export")
+async def export_experiments(fmt: str = Query("json", pattern="^(json|csv)$")):
+    rows = db.list_experiments(limit=200)
+    if fmt == "json":
+        return JSONResponse(content=rows, headers={"Content-Disposition": "attachment; filename=experiments.json"})
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "scenario", "state", "started_at", "ended_at", "configured_users", "summary_json"])
+    for r in rows:
+        writer.writerow([r["id"], r["scenario"], r["state"], r["started_at"], r["ended_at"], r["configured_users"], r["summary_json"]])
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=experiments.csv"},
+    )
+
+
+@app.get("/api/stream")
+async def stream_events():
+    q: asyncio.Queue = asyncio.Queue(maxsize=100)
+    sse_subscribers.append(q)
+    # Seed with recent persisted events
+    for ev in reversed(db.list_events(limit=15)):
+        q.put_nowait(ev)
+
+    async def event_generator():
+        try:
+            while True:
+                ev = await q.get()
+                yield f"data: {json.dumps(ev)}\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if q in sse_subscribers:
+                sse_subscribers.remove(q)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    return """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8"/>
-  <title>Carbon-Resilience Orchestrator | nakulan.in</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <style>
-    :root{
-      --bg:#f8fafc; --surface:#ffffff; --border:#e2e8f0; --text:#0f172a; --muted:#64748b;
-      --blue:#0284c7; --green:#16a34a; --green-bg:#dcfce7; --red:#dc2626; --red-bg:#fee2e2;
-      --amber:#d97706; --amber-bg:#fef3c7; --purple:#7c3aed;
-    }
-    *{box-sizing:border-box;margin:0;padding:0;}
-    body{font-family:'Inter',system-ui,sans-serif;background:var(--bg);color:var(--text);padding:28px 32px;max-width:1400px;margin:0 auto;}
-    header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;}
-    h1{font-size:24px;font-weight:800;letter-spacing:-0.02em;}
-    .sub{color:var(--muted);font-size:14px;margin-top:4px;}
-    .live-pill{display:inline-flex;align-items:center;gap:8px;padding:8px 16px;border-radius:999px;font-size:13px;font-weight:700;background:#f1f5f9;color:var(--muted);border:1px solid var(--border);}
-    .live-pill.on{background:var(--green-bg);color:var(--green);border-color:#bbf7d0;}
-    .pulse{width:8px;height:8px;border-radius:50%;background:currentColor;}
-
-    .demo-banner{display:none;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;border-radius:12px;padding:12px 18px;margin-bottom:18px;font-size:14px;font-weight:700;align-items:center;justify-content:space-between;}
-    .demo-banner.show{display:flex;}
-
-    .card{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:22px 24px;box-shadow:0 1px 3px rgba(15,23,42,0.04);}
-    .controls{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:22px;}
-    .ctrl-group{display:flex;flex-direction:column;gap:5px;}
-    .ctrl-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);}
-    select,input[type=number]{padding:9px 12px;border-radius:10px;border:1px solid var(--border);background:#fff;color:var(--text);font-size:14px;font-weight:500;}
-    .slider-wrap{display:flex;align-items:center;gap:12px;min-width:220px;}
-    input[type=range]{flex:1;accent-color:var(--blue);cursor:pointer;}
-    .u-val{font-size:15px;font-weight:800;min-width:36px;text-align:right;color:var(--blue);}
-    .btns{display:flex;gap:8px;margin-left:auto;}
-    button{padding:10px 16px;border-radius:10px;border:none;font-size:13.5px;font-weight:700;cursor:pointer;transition:transform 0.08s;}
-    button:active{transform:scale(0.98);}
-    .btn-demo{background:var(--purple);color:#fff;}
-    .btn-go{background:var(--text);color:#fff;}
-    .btn-stop{background:#fff;color:var(--red);border:1px solid #fecaca;}
-    .btn-reset{background:#f1f5f9;color:var(--text);}
-
-    .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-bottom:22px;}
-    .site-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px;}
-    .site-name{font-size:16px;font-weight:800;}
-    .site-desc{font-size:12.5px;color:var(--muted);margin-top:2px;}
-    .status-tag{padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:0.04em;}
-    .status-HEALTHY{background:var(--green-bg);color:var(--green);}
-    .status-SLOW{background:var(--amber-bg);color:var(--amber);}
-    .status-CRASHED{background:var(--red-bg);color:var(--red);}
-    .kpi-row{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin:14px 0;}
-    .kpi{background:#f8fafc;border:1px solid var(--border);border-radius:12px;padding:12px 14px;}
-    .kpi-lbl{font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;}
-    .kpi-num{font-size:22px;font-weight:800;margin-top:4px;}
-    .pods-bar{display:flex;align-items:center;justify-content:space-between;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);}
-    .dots{display:flex;gap:6px;}
-    .dot{width:14px;height:14px;border-radius:4px;background:var(--green);}
-    .dot.blue{background:var(--blue);}
-    .dot.red{background:var(--red);}
-
-    .grid2{display:grid;grid-template-columns:1.25fr 1fr;gap:20px;margin-bottom:22px;}
-    .chart-head{margin-bottom:14px;}
-    .chart-title{font-size:15px;font-weight:700;}
-    .chart-sub{font-size:12.5px;color:var(--muted);margin-top:2px;}
-
-    .log-list{max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;}
-    .log-item{display:flex;gap:12px;align-items:center;padding:10px 14px;border-radius:10px;background:#f8fafc;border:1px solid var(--border);font-size:13.5px;}
-    .log-time{font-family:monospace;font-size:12px;color:var(--muted);min-width:68px;}
-    .log-up{border-left:4px solid var(--green);}
-    .log-down{border-left:4px solid var(--blue);}
-    .log-err{border-left:4px solid var(--red);background:#fef2f2;}
-    .log-ok{border-left:4px solid var(--green);background:#f0fdf4;}
-    .log-info{border-left:4px solid #94a3b8;}
-  </style>
-</head>
-<body>
-  <header>
-    <div>
-      <h1>Carbon-Resilience Orchestrator</h1>
-      <div class="sub">Live traffic simulator, failure recovery &amp; carbon-aware autoscaling &middot; <strong>nakulan.in</strong></div>
-    </div>
-    <div id="pill" class="live-pill"><span class="pulse"></span><span id="statusText">Ready</span></div>
-  </header>
-
-  <div id="demoBanner" class="demo-banner">
-    <span id="demoText">Auto-Demo running...</span>
-    <span style="font-size:12px;font-weight:600;opacity:0.8;">Hands-free recording mode</span>
-  </div>
-
-  <div class="card controls">
-    <div class="ctrl-group">
-      <span class="ctrl-label">Target Website</span>
-      <select id="target">
-        <option value="stable">stable.nakulan.in (Baseline)</option>
-        <option value="crash">crash.nakulan.in (Fixed 1 Server)</option>
-        <option value="smart">smart.nakulan.in (Auto-Scaling)</option>
-      </select>
-    </div>
-
-    <div class="ctrl-group">
-      <span class="ctrl-label">Simulated Visitors</span>
-      <div class="slider-wrap">
-        <input id="users" type="range" min="0" max="100" value="5" oninput="onSlider(this.value)"/>
-        <span id="uVal" class="u-val">5</span>
-      </div>
-    </div>
-
-    <div class="ctrl-group">
-      <span class="ctrl-label">Grid Carbon (g/kWh)</span>
-      <input id="grid" type="number" value="711" style="width:84px" onchange="setGrid()"/>
-    </div>
-
-    <div class="ctrl-group" style="justify-content:center;padding-top:16px;">
-      <label style="font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;cursor:pointer;">
-        <input id="auto" type="checkbox" checked onchange="setAuto()"/> Auto-Scale Smart
-      </label>
-    </div>
-
-    <div class="btns">
-      <button class="btn-demo" onclick="runAutoDemo()">&#10024; Run Auto-Demo</button>
-      <button class="btn-go" onclick="startLoad()">&#9654; Start</button>
-      <button class="btn-stop" onclick="stopLoad()">&#9632; Stop</button>
-      <button class="btn-reset" onclick="resetStats()">Reset</button>
-    </div>
-  </div>
-
-  <div class="grid3">
-    <div class="card">
-      <div class="site-head">
-        <div>
-          <div class="site-name" style="color:var(--blue)">stable.nakulan.in</div>
-          <div class="site-desc">Static baseline &middot; ultra-low energy</div>
-        </div>
-        <span id="s_tag" class="status-tag status-HEALTHY">HEALTHY</span>
-      </div>
-      <div class="kpi-row">
-        <div class="kpi"><div class="kpi-lbl">Successful Visits</div><div class="kpi-num" id="s_ok">0</div></div>
-        <div class="kpi"><div class="kpi-lbl">Failed Visits</div><div class="kpi-num" id="s_fail">0</div></div>
-        <div class="kpi"><div class="kpi-lbl">Response Time</div><div class="kpi-num"><span id="s_lat">0</span> <small style="font-size:12px;color:var(--muted)">ms</small></div></div>
-        <div class="kpi"><div class="kpi-lbl">Carbon Emitted</div><div class="kpi-num"><span id="s_co2">0</span> <small style="font-size:12px;color:var(--muted)">g</small></div></div>
-      </div>
-      <div class="pods-bar">
-        <span class="site-desc"><strong id="s_rep">1</strong> active server</span>
-        <div class="dots" id="s_pods"></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="site-head">
-        <div>
-          <div class="site-name" style="color:var(--red)">crash.nakulan.in</div>
-          <div class="site-desc">Locked to 1 server &middot; crashes under spikes</div>
-        </div>
-        <span id="c_tag" class="status-tag status-HEALTHY">HEALTHY</span>
-      </div>
-      <div class="kpi-row">
-        <div class="kpi"><div class="kpi-lbl">Successful Visits</div><div class="kpi-num" id="c_ok">0</div></div>
-        <div class="kpi"><div class="kpi-lbl">Failed Visits</div><div class="kpi-num" style="color:var(--red)" id="c_fail">0</div></div>
-        <div class="kpi"><div class="kpi-lbl">Response Time</div><div class="kpi-num"><span id="c_lat">0</span> <small style="font-size:12px;color:var(--muted)">ms</small></div></div>
-        <div class="kpi"><div class="kpi-lbl">Carbon Emitted</div><div class="kpi-num"><span id="c_co2">0</span> <small style="font-size:12px;color:var(--muted)">g</small></div></div>
-      </div>
-      <div class="pods-bar">
-        <span class="site-desc"><strong id="c_rep">1</strong> fixed server</span>
-        <div class="dots" id="c_pods"></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="site-head">
-        <div>
-          <div class="site-name" style="color:var(--green)">smart.nakulan.in</div>
-          <div class="site-desc">Auto-scales servers up &amp; down live</div>
-        </div>
-        <span id="m_tag" class="status-tag status-HEALTHY">HEALTHY</span>
-      </div>
-      <div class="kpi-row">
-        <div class="kpi"><div class="kpi-lbl">Successful Visits</div><div class="kpi-num" style="color:var(--green)" id="m_ok">0</div></div>
-        <div class="kpi"><div class="kpi-lbl">Failed Visits</div><div class="kpi-num" id="m_fail">0</div></div>
-        <div class="kpi"><div class="kpi-lbl">Response Time</div><div class="kpi-num"><span id="m_lat">0</span> <small style="font-size:12px;color:var(--muted)">ms</small></div></div>
-        <div class="kpi"><div class="kpi-lbl">Carbon Emitted</div><div class="kpi-num"><span id="m_co2">0</span> <small style="font-size:12px;color:var(--muted)">g</small></div></div>
-      </div>
-      <div class="pods-bar">
-        <span class="site-desc"><strong id="m_rep">1</strong> active servers</span>
-        <div class="dots" id="m_pods"></div>
-      </div>
-    </div>
-  </div>
-
-  <div class="grid2">
-    <div class="card">
-      <div class="chart-head">
-        <div class="chart-title">Website Traffic vs. Crash Errors</div>
-        <div class="chart-sub">Shows whether visitors are getting through smoothly (green) or hitting errors (red)</div>
-      </div>
-      <canvas id="c1" height="125"></canvas>
-    </div>
-    <div class="card">
-      <div class="chart-head">
-        <div class="chart-title">Smart App Auto-Scaling &amp; Carbon Emissions</div>
-        <div class="chart-sub">Active server count rises automatically during traffic spikes and drops when idle</div>
-      </div>
-      <canvas id="c2" height="125"></canvas>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="chart-head">
-      <div class="chart-title">Live Activity Timeline</div>
-      <div class="chart-sub">Plain-English log of scaling actions, overloads, and automatic recoveries</div>
-    </div>
-    <div class="log-list" id="log"></div>
-  </div>
-
-<script>
-const chart1 = (typeof Chart !== 'undefined') ? new Chart(document.getElementById('c1'), {
-  type: 'line',
-  data: { labels: [], datasets: [
-    { label: 'Total Successful Visits', data: [], borderColor: '#16a34a', backgroundColor: 'rgba(22,163,74,0.08)', fill: true, tension: 0.3, pointRadius: 2 },
-    { label: 'Crash Errors', data: [], borderColor: '#dc2626', backgroundColor: 'rgba(220,38,38,0.08)', fill: true, tension: 0.3, pointRadius: 2 }
-  ]},
-  options: { responsive: true, animation: false, plugins: { legend: { position: 'bottom', labels: { usePointStyle: true, color: '#334155' } } }, scales: { x: { grid: { display: false } }, y: { beginAtZero: true } } }
-}) : null;
-
-const chart2 = (typeof Chart !== 'undefined') ? new Chart(document.getElementById('c2'), {
-  type: 'line',
-  data: { labels: [], datasets: [
-    { label: 'Smart Active Servers', data: [], borderColor: '#0284c7', backgroundColor: 'rgba(2,132,199,0.12)', fill: true, stepped: true, yAxisID: 'y' },
-    { label: 'Total Carbon (g CO2)', data: [], borderColor: '#7c3aed', tension: 0.3, yAxisID: 'y1' }
-  ]},
-  options: { responsive: true, animation: false, plugins: { legend: { position: 'bottom', labels: { usePointStyle: true, color: '#334155' } } },
-    scales: {
-      x: { grid: { display: false } },
-      y: { position: 'left', min: 0, max: 6, ticks: { stepSize: 1, color: '#0284c7' } },
-      y1: { position: 'right', beginAtZero: true, grid: { drawOnChartArea: false }, ticks: { color: '#7c3aed' } }
-    }
-  }
-}) : null;
-
-let sliderTimer = null;
-function onSlider(v){
-  document.getElementById('uVal').textContent = v;
-  clearTimeout(sliderTimer);
-  sliderTimer = setTimeout(function(){
-    fetch('/api/load/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({users:parseInt(v)})});
-  }, 150);
-}
-
-async function runAutoDemo(){ await fetch('/api/demo/start',{method:'POST'}); }
-async function startLoad(){
-  await fetch('/api/load/start',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({target:target.value,users:parseInt(users.value)})});
-}
-async function stopLoad(){ await fetch('/api/load/stop',{method:'POST'}); }
-async function resetStats(){ await fetch('/api/reset',{method:'POST'}); }
-async function setAuto(){
-  await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({auto_scale:auto.checked})});
-}
-async function setGrid(){
-  await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({grid_intensity:parseFloat(grid.value)})});
-}
-
-function renderDots(elId, count, cls) {
-  let html = '';
-  for (let i = 0; i < count; i++) html += '<span class="dot ' + cls + '"></span>';
-  document.getElementById(elId).innerHTML = html;
-}
-
-async function poll(){
-  const r = await fetch('/api/metrics'); const d = await r.json();
-  const pill = document.getElementById('pill');
-  const txt = document.getElementById('statusText');
-  const banner = document.getElementById('demoBanner');
-  if (d.demo_active) {
-    banner.className = 'demo-banner show';
-    document.getElementById('demoText').textContent = d.demo_phase || 'Auto-Demo running...';
-    document.getElementById('target').value = d.load_target;
-    document.getElementById('users').value = d.load_users;
-    document.getElementById('uVal').textContent = d.load_users;
-  } else {
-    banner.className = 'demo-banner';
-  }
-
-  if (d.load_active) {
-    pill.className = 'live-pill on';
-    txt.textContent = 'LIVE: ' + d.load_target + '.nakulan.in (' + d.load_users + ' visitors)';
-  } else {
-    pill.className = 'live-pill';
-    txt.textContent = 'Ready';
-  }
-
-  [['stable','s','blue'],['crash','c','red'],['smart','m','']].forEach(function(item){
-    const k = item[0], p = item[1], cls = item[2], st = d.stats[k];
-    document.getElementById(p+'_ok').textContent = st.ok;
-    document.getElementById(p+'_fail').textContent = st.fail;
-    document.getElementById(p+'_lat').textContent = st.latency_ms;
-    document.getElementById(p+'_co2').textContent = st.co2_g.toFixed(4);
-    document.getElementById(p+'_rep').textContent = st.replicas;
-    const tag = document.getElementById(p+'_tag');
-    tag.textContent = st.health === 'CRASHED' ? 'OVERLOADED' : (st.health === 'SLOW' ? 'SLOWING' : 'HEALTHY');
-    tag.className = 'status-tag status-' + st.health;
-    renderDots(p+'_pods', st.replicas, cls);
-  });
-
-  if (chart1 && chart2) {
-    const labels = d.history.map(function(x){ return x.t; });
-    chart1.data.labels = labels;
-    chart1.data.datasets[0].data = d.history.map(function(x){ return x.ok_total; });
-    chart1.data.datasets[1].data = d.history.map(function(x){ return x.crash_fail; });
-    chart1.update();
-
-    chart2.data.labels = labels;
-    chart2.data.datasets[0].data = d.history.map(function(x){ return x.smart_rep; });
-    chart2.data.datasets[1].data = d.history.map(function(x){ return x.co2_total; });
-    chart2.update();
-  }
-
-  const logEl = document.getElementById('log');
-  if (!d.events.length) {
-    logEl.innerHTML = '<div class="log-item log-info"><span class="log-time">--:--:--</span><span>No activity yet. Click Run Auto-Demo or Start.</span></div>';
-  } else {
-    logEl.innerHTML = d.events.map(function(e){
-      return '<div class="log-item log-' + e.kind + '"><span class="log-time">' + e.t + '</span><span>' + e.msg + '</span></div>';
-    }).join('');
-  }
-}
-setInterval(poll, 2000); poll();
-</script>
-</body>
-</html>"""
-
+    ui_path = os.path.join(os.path.dirname(__file__), "static", "index.html")
+    if os.path.exists(ui_path):
+        return FileResponse(ui_path, media_type="text/html")
+    return HTMLResponse("<h1>Control Center UI missing</h1>", status_code=404)

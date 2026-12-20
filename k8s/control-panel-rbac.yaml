@@ -2,11 +2,13 @@
 kind: ServiceAccount
 metadata:
   name: control-panel-sa
+  namespace: default
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: control-panel-role
+  namespace: default
 rules:
   - apiGroups: ["apps"]
     resources: ["deployments", "deployments/scale"]
@@ -14,15 +16,42 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: control-panel-rb
+  namespace: default
 subjects:
   - kind: ServiceAccount
     name: control-panel-sa
+    namespace: default
 roleRef:
   kind: Role
   name: control-panel-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: control-panel-node-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: control-panel-node-reader-rb
+subjects:
+  - kind: ServiceAccount
+    name: control-panel-sa
+    namespace: default
+roleRef:
+  kind: ClusterRole
+  name: control-panel-node-reader
   apiGroup: rbac.authorization.k8s.io

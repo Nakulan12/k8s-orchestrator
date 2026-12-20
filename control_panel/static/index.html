@@ -1,0 +1,427 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Carbon Orchestrator — Control Center</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --subtle: #f1f3f6;
+      --line: rgba(15, 23, 42, 0.09);
+      --line-strong: rgba(15, 23, 42, 0.16);
+      --ink: #0f172a;
+      --muted: #475569;
+      --faint: #94a3b8;
+      --base: #2563eb;
+      --crash: #dc2626;
+      --smart: #0d9488;
+      --radius: 14px;
+      --radius-sm: 10px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+    .shell { max-width: 1320px; margin: 0 auto; padding: 24px 28px 60px; }
+
+    /* Top bar */
+    .topbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 16px; margin-bottom: 18px;
+    }
+    .title-group h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+    .title-group p { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .meta-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 7px;
+      background: var(--card); border: 1px solid var(--line); border-radius: 999px;
+      padding: 5px 12px; font-size: 12px; color: var(--muted);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--smart); }
+    .dot.off { background: var(--crash); }
+
+    button {
+      font-family: 'Inter', sans-serif; font-size: 12.5px; font-weight: 500;
+      border-radius: var(--radius-sm); padding: 8px 14px; cursor: pointer;
+      border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+      transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    button:hover:not(:disabled) { background: var(--subtle); }
+    button:active:not(:disabled) { transform: scale(0.99); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.run-base { background: var(--base); border-color: var(--base); color: #fff; }
+    button.run-crash { background: var(--crash); border-color: var(--crash); color: #fff; }
+    button.run-smart { background: var(--smart); border-color: var(--smart); color: #fff; }
+    button.stop { background: #fff1f2; border-color: #fecdd3; color: var(--crash); }
+
+    /* Segmented nav */
+    .nav {
+      display: inline-flex; flex-wrap: wrap; gap: 4px;
+      background: var(--subtle); padding: 4px; border-radius: 12px;
+      border: 1px solid var(--line); margin-bottom: 22px;
+    }
+    .nav button {
+      border: none; background: transparent; color: var(--muted);
+      padding: 7px 14px; border-radius: 9px; font-size: 12.5px;
+    }
+    .nav button.active { background: var(--card); color: var(--ink); box-shadow: 0 1px 3px rgba(15,23,42,0.06); font-weight: 600; }
+
+    .view { display: none; }
+    .view.active { display: block; }
+
+    /* KPI row */
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
+    .card {
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+      padding: 16px 18px; box-shadow: 0 1px 2px rgba(15,23,42,0.03);
+    }
+    .k-lbl { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); }
+    .k-val { font-size: 25px; font-weight: 600; letter-spacing: -0.025em; margin-top: 4px; }
+    .k-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    /* MAPE-K rail */
+    .mapek {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 16px;
+    }
+    .mk {
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-sm);
+      padding: 11px 14px;
+    }
+    .mk.on { border-color: rgba(13,148,136,0.45); background: #f0fdfa; }
+    .mk-t { font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; color: var(--faint); }
+    .mk.on .mk-t { color: var(--smart); }
+    .mk-d { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Scenario cards */
+    .sc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 16px; }
+    .sc-card {
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+      padding: 18px 20px; display: flex; flex-direction: column; gap: 12px;
+      box-shadow: 0 1px 2px rgba(15,23,42,0.03);
+    }
+    .sc-top { display: flex; justify-content: space-between; align-items: center; }
+    .sc-tag { font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; }
+    .tag-base { background: #eff6ff; color: var(--base); }
+    .tag-crash { background: #fef2f2; color: var(--crash); }
+    .tag-smart { background: #f0fdfa; color: var(--smart); }
+    .sc-desc { font-size: 12.5px; color: var(--muted); }
+    .field-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; }
+    .field label { display: block; font-size: 10.5px; font-weight: 600; color: var(--faint); text-transform: uppercase; margin-bottom: 4px; }
+    .field input[type="number"] {
+      width: 100%; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line-strong);
+      background: var(--bg); color: var(--ink); font-family: 'IBM Plex Mono', monospace; font-size: 12.5px;
+    }
+    .inf-chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); padding-bottom: 7px; cursor: pointer; }
+
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
+    .card-h { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; font-size: 13px; font-weight: 600; }
+    canvas { width: 100%; height: 165px; display: block; border-radius: 8px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th { text-align: left; font-size: 11px; font-weight: 600; color: var(--faint); text-transform: uppercase; letter-spacing: 0.04em; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+    td { padding: 8px 10px; border-bottom: 1px solid rgba(15,23,42,0.05); color: var(--muted); }
+    td.num, th.num { text-align: right; }
+    .ok { color: var(--smart); font-weight: 600; }
+    .bad { color: var(--crash); font-weight: 600; }
+
+    @media (max-width: 1000px) {
+      .kpi-grid, .sc-grid, .two-col { grid-template-columns: 1fr; }
+      .mapek { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="topbar">
+      <div class="title-group">
+        <h1>Carbon-Resilience Orchestrator</h1>
+        <p class="mono">resilience-carbon-lab &middot; default &middot; control-panel-sa</p>
+      </div>
+      <div class="meta-bar">
+        <span class="chip"><span class="dot" id="sseDot"></span><span id="sseTxt">Connecting</span></span>
+        <span class="chip mono" id="runState">IDLE</span>
+        <span class="chip mono" id="runClock">0s</span>
+        <span class="chip mono" id="gridReadout">grid -- gCO2/kWh</span>
+        <button onclick="resetCounters()">Reset</button>
+        <button class="stop" id="btnStop" onclick="stopRun()" disabled>Stop</button>
+      </div>
+    </div>
+
+    <div class="nav">
+      <button class="active" onclick="openTab('overview', this)">Overview</button>
+      <button onclick="openTab('monitoring', this)">Live Monitoring</button>
+      <button onclick="openTab('workload', this)">Workload</button>
+      <button onclick="openTab('cluster', this)">Cluster</button>
+      <button onclick="openTab('carbon', this)">Carbon</button>
+      <button onclick="openTab('decisions', this)">Decisions</button>
+      <button onclick="openTab('compare', this)">Experiments</button>
+    </div>
+
+    <section id="tab-overview" class="view active">
+      <div class="kpi-grid">
+        <div class="card"><div class="k-lbl">Cluster Health</div><div class="k-val" id="mHealth">--</div><div class="k-sub mono" id="mNodes">nodes: --</div></div>
+        <div class="card"><div class="k-lbl">Smart Replicas</div><div class="k-val mono" id="mSmart">-- / --</div><div class="k-sub mono">RBAC bounds 1–6</div></div>
+        <div class="card"><div class="k-lbl">Throughput</div><div class="k-val mono" id="mRps">0.0</div><div class="k-sub mono" id="mCounts">0 ok &middot; 0 err</div></div>
+        <div class="card"><div class="k-lbl">Grid Carbon</div><div class="k-val mono" id="mCarbon">--</div><div class="k-sub mono" id="mSource">source: --</div></div>
+      </div>
+
+      <div class="mapek">
+        <div class="mk" id="mk-MONITOR"><div class="mk-t mono">MONITOR</div><div class="mk-d">K8s &amp; HTTP probes</div></div>
+        <div class="mk" id="mk-ANALYZE"><div class="mk-t mono">ANALYZE</div><div class="mk-d">Latency &amp; error ratio</div></div>
+        <div class="mk" id="mk-PLAN"><div class="mk-t mono">PLAN</div><div class="mk-d">Cooldown &amp; bounds</div></div>
+        <div class="mk" id="mk-EXECUTE"><div class="mk-t mono">EXECUTE</div><div class="mk-d">Scale API patch</div></div>
+        <div class="mk" id="mk-KNOWLEDGE"><div class="mk-t mono">KNOWLEDGE</div><div class="mk-d">SQLite audit log</div></div>
+      </div>
+
+      <div class="sc-grid">
+        <div class="sc-card">
+          <div class="sc-top"><span class="sc-tag tag-base mono">BASE</span><span class="mono" style="font-size:11.5px;color:var(--faint);">stable-app-svc:8081</span></div>
+          <p class="sc-desc">Fixed-replica baseline (2.5k SHA-256 iterations) with no autoscaling.</p>
+          <div class="field-row">
+            <div class="field"><label>Users</label><input type="number" id="uBASE" value="10" min="1" max="100"></div>
+            <div class="field"><label>Sec (0=&infin;)</label><input type="number" id="dBASE" value="25" min="0" max="600"></div>
+            <label class="inf-chk"><input type="checkbox" id="cBASE" onchange="toggleInf('BASE')">&infin;</label>
+          </div>
+          <button class="run-base" id="bBASE" onclick="startSc('BASE')">Run BASE</button>
+        </div>
+
+        <div class="sc-card">
+          <div class="sc-top"><span class="sc-tag tag-crash mono">CRASH</span><span class="mono" style="font-size:11.5px;color:var(--faint);">crash-app-svc:8082</span></div>
+          <p class="sc-desc">Single-pod CPU saturation stress (180k SHA-256 iterations), not a node crash.</p>
+          <div class="field-row">
+            <div class="field"><label>Users</label><input type="number" id="uCRASH" value="25" min="1" max="100"></div>
+            <div class="field"><label>Sec (0=&infin;)</label><input type="number" id="dCRASH" value="25" min="0" max="600"></div>
+            <label class="inf-chk"><input type="checkbox" id="cCRASH" onchange="toggleInf('CRASH')">&infin;</label>
+          </div>
+          <button class="run-crash" id="bCRASH" onclick="confirmCrash()">Run CRASH</button>
+        </div>
+
+        <div class="sc-card">
+          <div class="sc-top"><span class="sc-tag tag-smart mono">SMART</span><span class="mono" style="font-size:11.5px;color:var(--faint);">smart-app-svc:8083</span></div>
+          <p class="sc-desc">Autonomous MAPE-K controller scaling via Kubernetes RBAC (1–6 pods).</p>
+          <div class="field-row">
+            <div class="field"><label>Users</label><input type="number" id="uSMART" value="30" min="1" max="100"></div>
+            <div class="field"><label>Sec (0=&infin;)</label><input type="number" id="dSMART" value="40" min="0" max="600"></div>
+            <label class="inf-chk"><input type="checkbox" id="cSMART" onchange="toggleInf('SMART')">&infin;</label>
+          </div>
+          <button class="run-smart" id="bSMART" onclick="startSc('SMART')">Run SMART</button>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="card"><div class="card-h"><span>Requests / sec</span><span class="mono" id="lblRps">0.0</span></div><canvas id="cRps" width="600" height="165"></canvas></div>
+        <div class="card"><div class="card-h"><span>Mean latency (ms)</span><span class="mono" id="lblLat">—</span></div><canvas id="cLat" width="600" height="165"></canvas></div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-h"><span>Services</span><span class="mono" style="font-size:11.5px;color:var(--faint);">live K8s state</span></div>
+          <table><thead><tr><th>Endpoint</th><th class="num">Ready/Des</th><th class="num">OK</th><th class="num">Err</th><th class="num">RPS</th><th class="num">ms</th></tr></thead><tbody id="tSvc"></tbody></table>
+        </div>
+        <div class="card">
+          <div class="card-h"><span>Activity Log</span><span class="mono" style="font-size:11.5px;color:var(--faint);">SSE</span></div>
+          <div style="max-height:195px;overflow-y:auto;"><table><thead><tr><th>Time</th><th>Type</th><th>Message</th></tr></thead><tbody id="tEv"></tbody></table></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-monitoring" class="view">
+      <div class="two-col">
+        <div class="card"><div class="card-h"><span>Throughput</span></div><canvas id="cRps2" width="600" height="190"></canvas></div>
+        <div class="card"><div class="card-h"><span>Latency (ms)</span></div><canvas id="cLat2" width="600" height="190"></canvas></div>
+      </div>
+    </section>
+
+    <section id="tab-workload" class="view">
+      <div class="kpi-grid">
+        <div class="card"><div class="k-lbl">Configured Users</div><div class="k-val mono" id="wCfg">0</div></div>
+        <div class="card"><div class="k-lbl">Active Workers</div><div class="k-val mono" id="wAct">0</div></div>
+        <div class="card"><div class="k-lbl">Success Ratio</div><div class="k-val mono" id="wOkPct">--%</div></div>
+        <div class="card"><div class="k-lbl">Total Hits</div><div class="k-val mono" id="wTot">0</div></div>
+      </div>
+      <div class="card"><div class="card-h"><span>Error Series</span></div><canvas id="cErr" width="1100" height="190"></canvas></div>
+    </section>
+
+    <section id="tab-cluster" class="view">
+      <div class="card" style="margin-bottom:16px;"><div class="card-h"><span>Nodes</span></div><table><thead><tr><th>Node</th><th>Role</th><th>Ready</th><th class="num">CPU</th><th class="num">Memory</th></tr></thead><tbody id="tNodes"></tbody></table></div>
+      <div class="card"><div class="card-h"><span>Pods</span></div><table><thead><tr><th>Pod</th><th>Node</th><th>Phase</th><th>Ready</th><th class="num">Restarts</th></tr></thead><tbody id="tPods"></tbody></table></div>
+    </section>
+
+    <section id="tab-carbon" class="view">
+      <div class="kpi-grid">
+        <div class="card"><div class="k-lbl">Zone</div><div class="k-val mono" id="cbZone">--</div></div>
+        <div class="card"><div class="k-lbl">Intensity</div><div class="k-val mono" id="cbInt">--</div></div>
+        <div class="card"><div class="k-lbl">Regime</div><div class="k-val mono" id="cbReg">--</div></div>
+        <div class="card"><div class="k-lbl">Source</div><div class="k-val mono" style="font-size:15px;" id="cbSrc">--</div></div>
+      </div>
+      <div class="card"><p class="k-sub">Grid intensity uses Electricity Maps when configured; otherwise preset:* or simulated-fallback. Power and emissions are linear CPU estimates, not wall-meter readings.</p></div>
+    </section>
+
+    <section id="tab-decisions" class="view">
+      <div class="card"><div class="card-h"><span>MAPE-K Decisions</span><button onclick="loadDecisions()">Refresh</button></div><table><thead><tr><th>Time</th><th>Stage</th><th>Observation</th><th>Action</th><th class="num">Replicas</th><th>Status</th></tr></thead><tbody id="tDec"></tbody></table></div>
+    </section>
+
+    <section id="tab-compare" class="view">
+      <div class="card">
+        <div class="card-h"><span>Experiments</span><div style="display:flex;gap:8px;"><button onclick="loadExps()">Refresh</button><a href="/api/experiments/export?fmt=csv"><button>CSV</button></a><a href="/api/experiments/export?fmt=json"><button>JSON</button></a></div></div>
+        <table><thead><tr><th>ID</th><th>Scenario</th><th>State</th><th>Started</th><th class="num">Users</th><th>Summary</th></tr></thead><tbody id="tExp"></tbody></table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const s = { rps: [], lat: [], err: [] };
+    let activeTab = 'overview', startedAt = null, durSec = 0, lastLat = null;
+
+    function toggleInf(k) {
+      const c = document.getElementById('c' + k), d = document.getElementById('d' + k);
+      d.disabled = c.checked;
+      if (c.checked) d.value = 0; else if (+d.value === 0) d.value = k === 'SMART' ? 40 : 25;
+    }
+    function openTab(id, btn) {
+      activeTab = id;
+      document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+      document.querySelectorAll('.nav button').forEach(t => t.classList.remove('active'));
+      document.getElementById('tab-' + id).classList.add('active');
+      if (btn) btn.classList.add('active');
+      if (id === 'cluster') loadCluster();
+      if (id === 'decisions') loadDecisions();
+      if (id === 'compare') loadExps();
+    }
+    function fmt(ts) { return new Date(ts * 1000).toLocaleTimeString('en-GB', { hour12: false }); }
+
+    function plot(id, arr, stroke, fill) {
+      const el = document.getElementById(id); if (!el) return;
+      const ctx = el.getContext('2d'), w = el.width, h = el.height, pL = 44, pR = 12, pT = 12, pB = 20;
+      ctx.clearRect(0, 0, w, h);
+      const maxV = Math.max(5, ...arr) * 1.18;
+      ctx.strokeStyle = '#eef1f5'; ctx.lineWidth = 1; ctx.font = '11px IBM Plex Mono, monospace'; ctx.fillStyle = '#94a3b8'; ctx.textAlign = 'right';
+      for (let i = 0; i <= 3; i++) {
+        const y = pT + ((h - pT - pB) / 3) * i;
+        ctx.beginPath(); ctx.moveTo(pL, y); ctx.lineTo(w - pR, y); ctx.stroke();
+        ctx.fillText(Math.round(maxV * (1 - i / 3)), pL - 8, y + 4);
+      }
+      if (arr.length < 2) return;
+      const pts = arr.map((v, i) => [pL + (i / (arr.length - 1)) * (w - pL - pR), pT + (h - pT - pB) * (1 - v / maxV)]);
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+      ctx.lineTo(pts[pts.length - 1][0], h - pB); ctx.lineTo(pts[0][0], h - pB); ctx.closePath();
+      ctx.fillStyle = fill; ctx.fill();
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+      ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.stroke();
+    }
+
+    async function poll() {
+      try {
+        const d = await (await fetch('/api/metrics')).json();
+        const busy = !!d.active_scenario;
+        ['bBASE','bCRASH','bSMART'].forEach(id => document.getElementById(id).disabled = busy);
+        document.getElementById('btnStop').disabled = !busy;
+        document.getElementById('runState').textContent = busy ? `${d.active_scenario} · ${d.scenario_state}` : d.scenario_state;
+        if (busy && !startedAt) { startedAt = Date.now(); durSec = d.duration_s || 0; }
+        if (!busy) startedAt = null;
+
+        const sv = d.services || {}, sm = sv.smart || {};
+        document.getElementById('mHealth').textContent = d.cluster_healthy ? 'Healthy' : 'Degraded';
+        document.getElementById('mNodes').textContent = `${d.node_count ?? '--'} nodes`;
+        document.getElementById('mSmart').textContent = `${sm.ready_replicas ?? 0} / ${sm.replicas ?? 0}`;
+
+        let rps = 0, ok = 0, err = 0, latSum = 0, latN = 0;
+        const tb = document.getElementById('tSvc'); tb.innerHTML = '';
+        ['stable','crash','smart'].forEach(k => {
+          const x = sv[k] || {}; rps += x.rps || 0; ok += x.ok || 0; err += x.err || 0;
+          if (x.avg_ms) { latSum += x.avg_ms; latN++; }
+          tb.innerHTML += `<tr><td class="mono">${k}.nakulan.in</td><td class="mono num">${x.ready_replicas??0}/${x.replicas??0}</td><td class="mono num ok">${x.ok??0}</td><td class="mono num ${(x.err||0)>0?'bad':''}">${x.err??0}</td><td class="mono num">${(x.rps||0).toFixed(1)}</td><td class="mono num">${(x.avg_ms||0).toFixed(1)}</td></tr>`;
+        });
+        if (latN) lastLat = latSum / latN;
+        const chartLat = lastLat ?? 0;
+        document.getElementById('mRps').textContent = rps.toFixed(1);
+        document.getElementById('lblRps').textContent = rps.toFixed(1) + ' req/s';
+        document.getElementById('lblLat').textContent = lastLat !== null ? lastLat.toFixed(1) + ' ms' : '—';
+        document.getElementById('mCounts').textContent = `${ok} ok · ${err} err`;
+
+        const c = d.carbon || {};
+        document.getElementById('mCarbon').textContent = c.intensity ?? '--';
+        document.getElementById('mSource').textContent = `source: ${c.source || '--'}`;
+        document.getElementById('gridReadout').textContent = `grid ${c.intensity ?? '--'} gCO2/kWh`;
+        ['cbZone','cbInt','cbReg','cbSrc'].forEach((id, i) => {
+          document.getElementById(id).textContent = [c.zone, c.intensity, c.regime, c.source][i] ?? '--';
+        });
+
+        document.getElementById('wCfg').textContent = d.configured_users ?? 0;
+        document.getElementById('wAct').textContent = d.active_users ?? 0;
+        document.getElementById('wTot').textContent = ok + err;
+        document.getElementById('wOkPct').textContent = (ok + err) ? ((ok / (ok + err)) * 100).toFixed(1) + '%' : '--%';
+
+        s.rps.push(rps); if (s.rps.length > 60) s.rps.shift();
+        s.lat.push(chartLat); if (s.lat.length > 60) s.lat.shift();
+        s.err.push(err); if (s.err.length > 60) s.err.shift();
+        plot('cRps', s.rps, '#0d9488', 'rgba(13,148,136,0.10)');
+        plot('cLat', s.lat, '#2563eb', 'rgba(37,99,235,0.09)');
+        if (activeTab === 'monitoring') { plot('cRps2', s.rps, '#0d9488', 'rgba(13,148,136,0.10)'); plot('cLat2', s.lat, '#2563eb', 'rgba(37,99,235,0.09)'); }
+        if (activeTab === 'workload') plot('cErr', s.err, '#dc2626', 'rgba(220,38,38,0.09)');
+
+        document.querySelectorAll('.mk').forEach(e => e.classList.toggle('on', e.id === 'mk-' + d.mapek_stage));
+      } catch (_) {}
+    }
+
+    setInterval(() => {
+      const el = document.getElementById('runClock');
+      if (!startedAt) { el.textContent = '0s'; return; }
+      const n = Math.floor((Date.now() - startedAt) / 1000);
+      el.textContent = durSec > 0 ? `${n}/${durSec}s` : `${n}s · ∞`;
+    }, 500);
+
+    async function startSc(sc) {
+      const users = +document.getElementById('u' + sc).value || 10;
+      const duration_s = +document.getElementById('d' + sc).value || 0;
+      const r = await fetch('/api/scenarios/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ scenario: sc, users, duration_s }) });
+      if (!r.ok) alert((await r.json()).detail || 'Request rejected');
+      startedAt = Date.now(); durSec = duration_s; poll();
+    }
+    function confirmCrash() { if (confirm('Run CRASH heavy CPU stress on crash-app-svc:8082?')) startSc('CRASH'); }
+    async function stopRun() { await fetch('/api/scenarios/stop', { method: 'POST' }); poll(); }
+    async function resetCounters() { const r = await fetch('/api/reset', { method: 'POST' }); if (!r.ok) alert((await r.json()).detail || 'Busy'); lastLat = null; poll(); }
+
+    async function loadCluster() {
+      const d = await (await fetch('/api/cluster')).json();
+      document.getElementById('tNodes').innerHTML = d.nodes.map(n => `<tr><td class="mono">${n.name}</td><td>${n.role}</td><td class="${n.ready?'ok':'bad'}">${n.ready?'Ready':'NotReady'}</td><td class="mono num">${n.cpu}</td><td class="mono num">${n.memory}</td></tr>`).join('');
+      document.getElementById('tPods').innerHTML = d.pods.map(p => `<tr><td class="mono">${p.name}</td><td class="mono">${p.node}</td><td>${p.phase}</td><td class="${p.ready?'ok':'bad'}">${p.ready}</td><td class="mono num">${p.restarts}</td></tr>`).join('');
+    }
+    async function loadDecisions() {
+      const rows = await (await fetch('/api/decisions')).json();
+      document.getElementById('tDec').innerHTML = rows.map(r => `<tr><td class="mono">${fmt(r.ts)}</td><td class="mono">${r.stage}</td><td>${r.observation}</td><td class="mono">${r.action}</td><td class="mono num">${r.prev_replicas??'-'}→${r.desired_replicas??'-'}</td><td class="mono">${r.status}</td></tr>`).join('');
+    }
+    async function loadExps() {
+      const rows = await (await fetch('/api/experiments')).json();
+      document.getElementById('tExp').innerHTML = rows.map(e => `<tr><td class="mono">${e.id}</td><td class="mono">${e.scenario}</td><td class="mono">${e.state}</td><td class="mono">${fmt(e.started_at)}</td><td class="mono num">${e.configured_users}</td><td class="mono">${JSON.stringify(e.summary||{})}</td></tr>`).join('');
+    }
+
+    const es = new EventSource('/api/stream');
+    es.onopen = () => { document.getElementById('sseDot').className = 'dot'; document.getElementById('sseTxt').textContent = 'Live'; };
+    es.onmessage = m => {
+      try {
+        const ev = JSON.parse(m.data);
+        const tb = document.getElementById('tEv');
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td class="mono">${fmt(ev.ts)}</td><td class="mono">${ev.category}</td><td>${ev.message}</td>`;
+        tb.prepend(tr); while (tb.children.length > 25) tb.removeChild(tb.lastChild);
+      } catch (_) {}
+    };
+    es.onerror = () => { document.getElementById('sseDot').className = 'dot off'; document.getElementById('sseTxt').textContent = 'Retry'; };
+
+    poll(); setInterval(poll, 1500);
+  </script>
+</body>
+</html>
