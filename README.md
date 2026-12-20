@@ -76,8 +76,3 @@ A live, carbon-aware Kubernetes orchestration lab that demonstrates **real-time 
 Open `http://127.0.0.1:8000` (or `https://dashboard.nakulan.in` with `cloudflared tunnel run carbon-lab`) and click **Run Auto-Demo**.
 
 ---
-
-## Author
-
-**Nakulan R** - M.Sc. Software Systems @ SKASC, Coimbatore  
-Portfolio: [nakulan.in](https://www.nakulan.in) | LinkedIn: [linkedin.com/in/nakulan-r](https://www.linkedin.com/in/nakulan-r) | GitHub: [@Nakulan12](https://github.com/Nakulan12)
