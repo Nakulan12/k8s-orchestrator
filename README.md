@@ -5,6 +5,7 @@ A live, carbon-aware Kubernetes orchestration lab that demonstrates **real-time 
 ![Kubernetes](https://img.shields.io/badge/Kubernetes-Kind-326CE5?logo=kubernetes&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
+![CI Pipeline](https://github.com/Nakulan12/k8s-orchestrator/actions/workflows/ci.yml/badge.svg)
 ![Cloudflare](https://img.shields.io/badge/Cloudflare_Tunnel-F38020?logo=cloudflare&logoColor=white)
 
 ---
