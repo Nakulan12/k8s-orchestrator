@@ -38,9 +38,12 @@ state = {
     "load_target": "crash",
     "load_users": 5,
     "load_task": None,
+    "demo_active": False,
+    "demo_phase": "",
+    "demo_task": None,
     "stats": fresh_stats(),
-    "history": deque(maxlen=40),
-    "events": deque(maxlen=25),
+    "history": deque(maxlen=45),
+    "events": deque(maxlen=30),
 }
 
 def log_event(kind: str, msg: str):
@@ -62,7 +65,7 @@ def set_replicas(dep_name: str, count: int):
     )
 
 async def load_worker():
-    async with httpx.AsyncClient(timeout=2.0) as client_http:
+    async with httpx.AsyncClient(timeout=5.0) as client_http:
         while state["load_active"]:
             target = state["load_target"]
             users = max(0, min(120, state["load_users"]))
@@ -90,6 +93,62 @@ async def load_worker():
             await asyncio.gather(*[single_hit() for _ in range(users)])
             await asyncio.sleep(0.25)
 
+def ensure_load_worker():
+    if not state["load_active"] or state["load_task"] is None or state["load_task"].done():
+        state["load_active"] = True
+        state["load_task"] = asyncio.create_task(load_worker())
+
+async def demo_runner():
+    try:
+        # Phase 0: Reset cleanly
+        state["stats"] = fresh_stats()
+        state["history"].clear()
+        state["events"].clear()
+        state["auto_scale"] = True
+
+        # Phase 1: Stable baseline
+        state["demo_phase"] = "Phase 1/5 — Baseline: stable.nakulan.in (20 visitors)"
+        log_event("info", "AUTO-DEMO Phase 1/5: Testing stable.nakulan.in baseline (20 visitors)")
+        state["load_target"] = "stable"
+        state["load_users"] = 20
+        ensure_load_worker()
+        await asyncio.sleep(10)
+
+        # Phase 2: Crash overload
+        state["demo_phase"] = "Phase 2/5 — Overload: crash.nakulan.in (35 visitors)"
+        log_event("err", "AUTO-DEMO Phase 2/5: Spiking crash.nakulan.in (35 visitors, fixed 1 server)")
+        state["load_target"] = "crash"
+        state["load_users"] = 35
+        await asyncio.sleep(15)
+
+        # Phase 3: Crash recovery
+        state["demo_phase"] = "Phase 3/5 — Recovery: Reducing crash.nakulan.in to 4 visitors"
+        log_event("ok", "AUTO-DEMO Phase 3/5: Reducing traffic to 4 visitors to recover crash.nakulan.in")
+        state["load_users"] = 4
+        await asyncio.sleep(10)
+
+        # Phase 4: Smart auto-scale UP
+        state["demo_phase"] = "Phase 4/5 — Auto-Scale UP: smart.nakulan.in (25 visitors)"
+        log_event("up", "AUTO-DEMO Phase 4/5: Spiking smart.nakulan.in (25 visitors — watch servers scale UP)")
+        state["load_target"] = "smart"
+        state["load_users"] = 25
+        await asyncio.sleep(18)
+
+        # Phase 5: Smart auto-scale DOWN
+        state["demo_phase"] = "Phase 5/5 — Carbon-Save Scale DOWN: Traffic stopped"
+        log_event("down", "AUTO-DEMO Phase 5/5: Traffic stopped — scaling smart-app DOWN to save CO2")
+        state["load_active"] = False
+        if state["load_task"] and not state["load_task"].done():
+            state["load_task"].cancel()
+        await asyncio.sleep(12)
+
+        log_event("ok", "AUTO-DEMO COMPLETE — Ready for replay")
+    except asyncio.CancelledError:
+        log_event("info", "AUTO-DEMO cancelled")
+    finally:
+        state["demo_active"] = False
+        state["demo_phase"] = ""
+
 @app.on_event("startup")
 async def start_telemetry_loop():
     async def loop():
@@ -109,7 +168,6 @@ async def start_telemetry_loop():
                 if total > 0:
                     st["recent_fail_rate"] = round((d_fail / total) * 100, 1)
                 else:
-                    # Cool down smoothly when traffic drops
                     st["recent_fail_rate"] = round(max(0.0, st["recent_fail_rate"] - 25.0), 1)
 
                 if st["recent_fail_rate"] >= 25.0:
@@ -126,11 +184,10 @@ async def start_telemetry_loop():
                         log_event("ok", k + ".nakulan.in recovered back to normal")
                     prev_health[k] = st["health"]
 
-            # Live autoscaling for smart-app
-            if state["auto_scale"] and (time.time() - last_scale > 6):
+            if state["auto_scale"] and (time.time() - last_scale > 5):
                 cur = state["stats"]["smart"]["replicas"]
                 if state["load_active"] and state["load_target"] == "smart" and state["load_users"] >= 20 and cur < 6:
-                    target_rep = min(6, cur + 1)
+                    target_rep = min(6, cur + 2)
                     set_replicas("smart-app", target_rep)
                     log_event("up", "Scaled UP smart-app: " + str(cur) + " -> " + str(target_rep) + " servers (handling " + str(state["load_users"]) + " visitors)")
                     last_scale = time.time()
@@ -161,9 +218,7 @@ async def start_load(req: LoadReq):
         return {"error": "invalid target"}
     state["load_target"] = req.target
     state["load_users"] = max(0, min(120, req.users))
-    if not state["load_active"] or state["load_task"] is None or state["load_task"].done():
-        state["load_active"] = True
-        state["load_task"] = asyncio.create_task(load_worker())
+    ensure_load_worker()
     log_event("info", "Traffic active -> " + req.target + ".nakulan.in (" + str(state["load_users"]) + " visitors)")
     return {"status": "started"}
 
@@ -184,8 +239,20 @@ async def stop_load():
     state["load_active"] = False
     if state["load_task"] and not state["load_task"].done():
         state["load_task"].cancel()
-    log_event("info", "Traffic test paused")
+    if state["demo_task"] and not state["demo_task"].done():
+        state["demo_task"].cancel()
+    state["demo_active"] = False
+    state["demo_phase"] = ""
+    log_event("info", "Traffic & demo paused")
     return {"status": "stopped"}
+
+@app.post("/api/demo/start")
+async def start_demo():
+    if state["demo_active"]:
+        return {"status": "already_running"}
+    state["demo_active"] = True
+    state["demo_task"] = asyncio.create_task(demo_runner())
+    return {"status": "demo_started"}
 
 @app.post("/api/reset")
 async def reset_stats():
@@ -215,6 +282,8 @@ async def metrics():
         "load_active": state["load_active"],
         "load_target": state["load_target"],
         "load_users": state["load_users"],
+        "demo_active": state["demo_active"],
+        "demo_phase": state["demo_phase"],
         "auto_scale": state["auto_scale"],
         "grid_intensity": state["grid_intensity"],
         "stats": state["stats"],
@@ -239,24 +308,28 @@ async def index():
     }
     *{box-sizing:border-box;margin:0;padding:0;}
     body{font-family:'Inter',system-ui,sans-serif;background:var(--bg);color:var(--text);padding:28px 32px;max-width:1400px;margin:0 auto;}
-    header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;}
+    header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;}
     h1{font-size:24px;font-weight:800;letter-spacing:-0.02em;}
     .sub{color:var(--muted);font-size:14px;margin-top:4px;}
     .live-pill{display:inline-flex;align-items:center;gap:8px;padding:8px 16px;border-radius:999px;font-size:13px;font-weight:700;background:#f1f5f9;color:var(--muted);border:1px solid var(--border);}
     .live-pill.on{background:var(--green-bg);color:var(--green);border-color:#bbf7d0;}
     .pulse{width:8px;height:8px;border-radius:50%;background:currentColor;}
 
+    .demo-banner{display:none;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;border-radius:12px;padding:12px 18px;margin-bottom:18px;font-size:14px;font-weight:700;align-items:center;justify-content:space-between;}
+    .demo-banner.show{display:flex;}
+
     .card{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:22px 24px;box-shadow:0 1px 3px rgba(15,23,42,0.04);}
-    .controls{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-bottom:22px;}
+    .controls{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:22px;}
     .ctrl-group{display:flex;flex-direction:column;gap:5px;}
     .ctrl-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);}
     select,input[type=number]{padding:9px 12px;border-radius:10px;border:1px solid var(--border);background:#fff;color:var(--text);font-size:14px;font-weight:500;}
-    .slider-wrap{display:flex;align-items:center;gap:12px;min-width:250px;}
+    .slider-wrap{display:flex;align-items:center;gap:12px;min-width:220px;}
     input[type=range]{flex:1;accent-color:var(--blue);cursor:pointer;}
-    .u-val{font-size:15px;font-weight:800;min-width:42px;text-align:right;color:var(--blue);}
-    .btns{display:flex;gap:10px;margin-left:auto;}
-    button{padding:10px 18px;border-radius:10px;border:none;font-size:14px;font-weight:700;cursor:pointer;transition:transform 0.08s;}
+    .u-val{font-size:15px;font-weight:800;min-width:36px;text-align:right;color:var(--blue);}
+    .btns{display:flex;gap:8px;margin-left:auto;}
+    button{padding:10px 16px;border-radius:10px;border:none;font-size:13.5px;font-weight:700;cursor:pointer;transition:transform 0.08s;}
     button:active{transform:scale(0.98);}
+    .btn-demo{background:var(--purple);color:#fff;}
     .btn-go{background:var(--text);color:#fff;}
     .btn-stop{background:#fff;color:var(--red);border:1px solid #fecaca;}
     .btn-reset{background:#f1f5f9;color:var(--text);}
@@ -303,6 +376,11 @@ async def index():
     <div id="pill" class="live-pill"><span class="pulse"></span><span id="statusText">Ready</span></div>
   </header>
 
+  <div id="demoBanner" class="demo-banner">
+    <span id="demoText">Auto-Demo running...</span>
+    <span style="font-size:12px;font-weight:600;opacity:0.8;">Hands-free recording mode</span>
+  </div>
+
   <div class="card controls">
     <div class="ctrl-group">
       <span class="ctrl-label">Target Website</span>
@@ -314,7 +392,7 @@ async def index():
     </div>
 
     <div class="ctrl-group">
-      <span class="ctrl-label">Simulated Visitors (Slide Up to Test / Down to Recover)</span>
+      <span class="ctrl-label">Simulated Visitors</span>
       <div class="slider-wrap">
         <input id="users" type="range" min="0" max="100" value="5" oninput="onSlider(this.value)"/>
         <span id="uVal" class="u-val">5</span>
@@ -323,16 +401,17 @@ async def index():
 
     <div class="ctrl-group">
       <span class="ctrl-label">Grid Carbon (g/kWh)</span>
-      <input id="grid" type="number" value="711" style="width:90px" onchange="setGrid()"/>
+      <input id="grid" type="number" value="711" style="width:84px" onchange="setGrid()"/>
     </div>
 
     <div class="ctrl-group" style="justify-content:center;padding-top:16px;">
-      <label style="font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:6px;cursor:pointer;">
-        <input id="auto" type="checkbox" checked onchange="setAuto()"/> Auto-Scale Smart App
+      <label style="font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input id="auto" type="checkbox" checked onchange="setAuto()"/> Auto-Scale Smart
       </label>
     </div>
 
     <div class="btns">
+      <button class="btn-demo" onclick="runAutoDemo()">&#10024; Run Auto-Demo</button>
       <button class="btn-go" onclick="startLoad()">&#9654; Start</button>
       <button class="btn-stop" onclick="stopLoad()">&#9632; Stop</button>
       <button class="btn-reset" onclick="resetStats()">Reset</button>
@@ -460,6 +539,7 @@ function onSlider(v){
   }, 150);
 }
 
+async function runAutoDemo(){ await fetch('/api/demo/start',{method:'POST'}); }
 async function startLoad(){
   await fetch('/api/load/start',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({target:target.value,users:parseInt(users.value)})});
@@ -485,6 +565,17 @@ async function poll(){
   const r = await fetch('/api/metrics'); const d = await r.json();
   const pill = document.getElementById('pill');
   const txt = document.getElementById('statusText');
+  const banner = document.getElementById('demoBanner');
+  if (d.demo_active) {
+    banner.className = 'demo-banner show';
+    document.getElementById('demoText').textContent = d.demo_phase || 'Auto-Demo running...';
+    document.getElementById('target').value = d.load_target;
+    document.getElementById('users').value = d.load_users;
+    document.getElementById('uVal').textContent = d.load_users;
+  } else {
+    banner.className = 'demo-banner';
+  }
+
   if (d.load_active) {
     pill.className = 'live-pill on';
     txt.textContent = 'LIVE: ' + d.load_target + '.nakulan.in (' + d.load_users + ' visitors)';
@@ -521,7 +612,7 @@ async function poll(){
 
   const logEl = document.getElementById('log');
   if (!d.events.length) {
-    logEl.innerHTML = '<div class="log-item log-info"><span class="log-time">--:--:--</span><span>No activity yet. Choose a website and click Start.</span></div>';
+    logEl.innerHTML = '<div class="log-item log-info"><span class="log-time">--:--:--</span><span>No activity yet. Click Run Auto-Demo or Start.</span></div>';
   } else {
     logEl.innerHTML = d.events.map(function(e){
       return '<div class="log-item log-' + e.kind + '"><span class="log-time">' + e.t + '</span><span>' + e.msg + '</span></div>';
@@ -532,3 +623,4 @@ setInterval(poll, 2000); poll();
 </script>
 </body>
 </html>"""
+
